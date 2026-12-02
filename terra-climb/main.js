@@ -3437,16 +3437,19 @@ struct ArchUniforms {
   originOff: vec4f, // x = anchorX - ox, y = 0, z = anchorZ - oz, w = isSrgbTarget
   sunDir: vec4f,    // xyz = unit sun direction, w = ambientBoost
   camPos: vec4f,    // xyz = camPos (origin-relative), w = unused
+  fogParams: vec4f, // x = fogNear, y = fogFar, z = haze, w = hazeFar
+  fogColor: vec4f,  // xyz = linear horizon fog color, w = unused
 };
 @group(0) @binding(0) var<uniform> u: ArchUniforms;
 @group(0) @binding(1) var archSamp: sampler;
-@group(0) @binding(2) var archTex: texture_2d<f32>;
+@group(0) @binding(2) var bannerTex: texture_2d_array<f32>;
+@group(0) @binding(3) var signTex: texture_2d_array<f32>;
 
 struct VsIn {
   @location(0) pos: vec3f,
   @location(1) norm: vec3f,
   @location(2) uv: vec2f,
-  @location(3) col: vec4f, // rgb = sRGB color, a = 1.0 for banner texture, 0.0 for solid frame/paint
+  @location(3) col: vec4f, // rgb = sRGB color, a = 0 solid, >=1 banner layer (1+idx), <=-1 sign layer -(1+idx)
 };
 struct VsOut {
   @builtin(position) clipPos: vec4f,
@@ -3467,12 +3470,34 @@ fn linToSrgb(c: vec3f) -> vec3f {
   let hi = 1.055 * pow(clamped, vec3f(1.0 / 2.4)) - 0.055;
   return clamp(select(hi, lo, clamped <= vec3f(0.0031308)), vec3f(0.0), vec3f(1.0));
 }
+fn fogWeight(fogDepth: f32) -> f32 {
+  let beta = 2.5 * u.fogParams.z / max(u.fogParams.w, 1.0);
+  let haze = 1.0 - exp(-beta * fogDepth);
+  let melt = smoothstep(u.fogParams.x, u.fogParams.y, fogDepth);
+  return 1.0 - (1.0 - haze) * (1.0 - melt);
+}
+fn tonemapSoftClip(c: vec3f) -> vec3f {
+  let shoulder = 0.75;
+  let white = 1.05;
+  let range = white - shoulder;
+  let peak = max(c.r, max(c.g, c.b));
+  let over = max(peak - shoulder, 0.0);
+  let mapped = min(peak, shoulder + range * (1.0 - exp(-over / range)));
+  let scaled = c * (mapped / max(peak, 1e-4));
+  let t = clamp(over / (range * 2.0), 0.0, 1.0);
+  return mix(scaled, vec3f(mapped), t * t);
+}
 
 @vertex
 fn vs(v: VsIn) -> VsOut {
   var o: VsOut;
   let relPos = vec3f(v.pos.x + u.originOff.x, v.pos.y, v.pos.z + u.originOff.z);
-  o.clipPos = u.viewProj * vec4f(relPos, 1.0);
+  let dist = distance(relPos, u.camPos.xyz);
+  if (dist > u.fogParams.y + 12.0) {
+    o.clipPos = vec4f(0.0, 0.0, 2.0, 1.0);
+  } else {
+    o.clipPos = u.viewProj * vec4f(relPos, 1.0);
+  }
   o.worldPos = relPos;
   o.norm = v.norm;
   o.uv = v.uv;
@@ -3482,8 +3507,12 @@ fn vs(v: VsIn) -> VsOut {
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4f {
-  // Always sample texture in uniform control flow (WGSL requirement)
-  let texSrgb = textureSample(archTex, archSamp, in.uv).rgb;
+  // Sample both texture arrays in uniform control flow (WGSL requirement)
+  let bannerLayer = u32(max(in.col.a - 1.0, 0.0) + 0.5);
+  let signLayer = u32(max(-in.col.a - 1.0, 0.0) + 0.5);
+  let bannerSrgb = textureSample(bannerTex, archSamp, in.uv, bannerLayer).rgb;
+  let signSrgb = textureSample(signTex, archSamp, in.uv, signLayer).rgb;
+
   let N = normalize(in.norm);
   let L = normalize(u.sunDir.xyz);
   let V = normalize(u.camPos.xyz - in.worldPos);
@@ -3496,18 +3525,25 @@ fn fs(in: VsOut) -> @location(0) vec4f {
   let spec = pow(max(dot(N, H), 0.0), 22.0) * 0.14 * select(1.0, 0.0, abs(N.y) > 0.92);
   let frameLit = baseLin * (hemi + 0.58 * ndl) + vec3f(spec);
 
-  // Backlit pro-cycling overhead banner face (crisp & readable from both sides and in shadow/night)
+  // Backlit overhead banners & high-contrast road signs
+  let isBanner = step(0.5, in.col.a);
+  let isSign = step(0.5, -in.col.a);
+  let isTex = max(isBanner, isSign);
+  let texSrgb = mix(bannerSrgb, signSrgb, isSign);
   let texLin = srgbToLin(texSrgb);
-  let bannerLit = texLin * (0.68 + 0.34 * ndl + 0.08 * max(N.y, 0.0));
+  let texLit = texLin * (0.68 + 0.34 * ndl + 0.08 * max(N.y, 0.0));
 
-  let lit = mix(frameLit, bannerLit, step(0.5, in.col.a));
-  let outCol = select(linToSrgb(lit), lit, u.originOff.w > 0.5);
+  let lit = mix(frameLit, texLit, isTex);
+  let fogDepth = distance(in.worldPos, u.camPos.xyz);
+  let fogged = mix(lit, u.fogColor.rgb, fogWeight(fogDepth));
+  let toned = tonemapSoftClip(max(fogged, vec3f(0.0)));
+  let outCol = select(linToSrgb(toned), toned, u.originOff.w > 0.5);
   return vec4f(outCol, 1.0);
 }
 `;
 
-  const ARCH_SHADOW_MAX_VERTS = 4096;
-  const ARCH_SHADOW_MAX_INDICES = 6144;
+  const ARCH_SHADOW_MAX_VERTS = 8192;
+  const ARCH_SHADOW_MAX_INDICES = 12288;
   const ARCH_SHADOW_RADIUS_M = 240;
 
   const arch3d = {
@@ -3528,21 +3564,30 @@ fn fs(in: VsOut) -> @location(0) vec4f {
     shaderMod: null,
     sampler: null,
     pipe: null,
+    roadPipe: null,
     pipeKey: '',
     ubuf: null,
-    uData: new Float32Array(28),
+    uData: new Float32Array(36),
     vbuf: null,
     ibuf: null,
-    atlasTex: null,
+    bannerTex: null,
+    signTex: null,
     bindGroup: null,
+    solidIndexCount: 0,
+    roadIndexCount: 0,
     indexCount: 0,
     anchorX: 0,
     anchorZ: 0,
     shadowParts: [],
     sourceRoute: null,
+    orientRoute: null,
+    orientedForRoute: false,
     sourceClimbs: [],
+    previewStop: null,
+    osmRoadObjects: [],
     sourceKey: '',
     builtKey: '',
+    texBuiltKey: '',
   };
 
   // Native Biketerra `pools.misc` shadow-casting proxy for nearby 3D climb gantries
@@ -3621,17 +3666,40 @@ fn fs(in: VsOut) -> @location(0) vec4f {
 
     const r2 = ARCH_SHADOW_RADIUS_M * ARCH_SHADOW_RADIUS_M;
     const nearParts = [];
-    let keyParts = arch3d.builtKey;
     for (let i = 0; i < arch3d.shadowParts.length; i++) {
       const part = arch3d.shadowParts[i];
       const dx = part.cx - camWorldX;
       const dz = part.cz - camWorldZ;
-      if (dx * dx + dz * dz <= r2) {
-        nearParts.push(part);
-        keyParts += '|' + i;
+      const d2 = dx * dx + dz * dz;
+      if (d2 <= r2) {
+        nearParts.push({ idx: i, part, d2 });
       }
     }
     if (!nearParts.length) return null;
+
+    // Prioritize closest shadow casters first if the buffer fills in dense areas,
+    // then sort selected indices ascending so activeKey stays stable as parts stay in range.
+    nearParts.sort((a, b) => a.d2 - b.d2);
+    const picked = [];
+    let availV = 0;
+    let availI = 0;
+    for (let p = 0; p < nearParts.length; p++) {
+      const item = nearParts[p];
+      const pVertCount = item.part.verts.length / 6;
+      const pIdxCount = item.part.indices.length;
+      if (availV + pVertCount > ARCH_SHADOW_MAX_VERTS || availI + pIdxCount > ARCH_SHADOW_MAX_INDICES) {
+        continue;
+      }
+      availV += pVertCount;
+      availI += pIdxCount;
+      picked.push(item);
+    }
+    if (!picked.length) return null;
+    picked.sort((a, b) => a.idx - b.idx);
+    let keyParts = arch3d.builtKey;
+    for (let p = 0; p < picked.length; p++) {
+      keyParts += '|' + picked[p].idx;
+    }
 
     if (archShadow.activeKey !== keyParts && !archShadow.uploading) {
       const po = archShadow.posOut;
@@ -3642,14 +3710,11 @@ fn fs(in: VsOut) -> @location(0) vec4f {
       let minX = Infinity, minY = Infinity, minZ = Infinity;
       let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
 
-      for (let p = 0; p < nearParts.length; p++) {
-        const part = nearParts[p];
+      for (let p = 0; p < picked.length; p++) {
+        const part = picked[p].part;
         const pv = part.verts;
         const pi = part.indices;
         const pVertCount = pv.length / 6;
-        if (vOff + pVertCount > ARCH_SHADOW_MAX_VERTS || iOff + pi.length > ARCH_SHADOW_MAX_INDICES) {
-          break;
-        }
         for (let k = 0; k < pVertCount; k++) {
           const s = k * 6;
           const d3 = (vOff + k) * 3;
@@ -4080,32 +4145,1468 @@ fn fs(in: VsOut) -> @location(0) vec4f {
     ctx.restore();
   }
 
-  function createBannerAtlasCanvas(climbs) {
-    const cellW = 1024;
-    const cellH = 160;
-    const rows = Math.max(1, climbs.length);
-    const canvas = document.createElement('canvas');
-    canvas.width = cellW * 2; // col 0 = Start, col 1 = Summit
-    canvas.height = rows * cellH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    for (let i = 0; i < climbs.length; i++) {
-      drawStartBannerCell(ctx, 0, i * cellH, cellW, cellH, climbs[i]);
-      drawSummitBannerCell(ctx, cellW, i * cellH, cellW, cellH, climbs[i]);
+  const boardStyle = /^(guide|route|restriction|warning|prop|barrier|traffic_calming|emergency|transit|sign|city_limit|height_restrictor|information|viewpoint):/;
+  const exactRoadObjectTypes = /^(bench|stop|yield|signal|street_lamp|bus_stop|platform|bus_station|shelter|crossing|rail_crossing|milestone|speed_camera|bicycle_parking|drinking_water|telephone|waste_basket|information|viewpoint|emergency_access_point|fire_hydrant)$/;
+  const routeSymbols = new Map();
+
+  function loadRouteSymbols(objects) {
+    for (const { appearance, symbolUrl } of objects) {
+      if (typeof appearance !== 'string' || !appearance.startsWith('route:') || typeof symbolUrl !== 'string' ||
+          !/^https:\/\/upload\.wikimedia\.org\/wikipedia\/commons\//.test(symbolUrl) ||
+          routeSymbols.has(appearance)) continue;
+      const image = new Image();
+      routeSymbols.set(appearance, image);
+      image.crossOrigin = 'anonymous';
+      image.onload = () => { if (!cleaned) arch3d.builtKey = null; };
+      image.src = symbolUrl;
     }
-    return { canvas, rows, cellW, cellH };
   }
 
-  function buildArchesGeometry(route, climbs, maxClimbs) {
+  const TRAFFIC_SIGN_CODES = {
+    // Stop
+    'fi:232': 'stop', 'fi:b6': 'stop', 'se:b2': 'stop', 'no:204': 'stop', 'dk:b13': 'stop',
+    'de:206': 'stop', 'at:52.24': 'stop', 'ch:3.01': 'stop', 'nl:b7': 'stop', 'nl:b07': 'stop',
+    'be:b5': 'stop', 'fr:ab4': 'stop', 'es:r2': 'stop', 'it:ii.37': 'stop', 'pl:b-20': 'stop',
+    'cz:p6': 'stop', 'gb:601.1': 'stop', 'ie:rus 027': 'stop', 'us:r1-1': 'stop',
+    // Yield / Give Way
+    'fi:231': 'yield', 'fi:b5': 'yield', 'se:b1': 'yield', 'no:202': 'yield', 'dk:b11': 'yield',
+    'de:205': 'yield', 'at:52.23': 'yield', 'ch:3.02': 'yield', 'nl:b6': 'yield', 'nl:b06': 'yield',
+    'be:b1': 'yield', 'fr:ab3a': 'yield', 'es:r1': 'yield', 'it:ii.36': 'yield', 'pl:a-7': 'yield',
+    'cz:p4': 'yield', 'gb:602': 'yield', 'ie:rus 026': 'yield', 'us:r1-2': 'yield',
+    // Priority Road / End Priority
+    'fi:211': 'priority', 'fi:b1': 'priority', 'se:b4': 'priority', 'no:206': 'priority', 'dk:b16': 'priority',
+    'de:306': 'priority', 'ch:3.03': 'priority', 'nl:b1': 'priority', 'be:b9': 'priority',
+    'fr:ab6': 'priority', 'pl:d-1': 'priority', 'cz:p2': 'priority',
+    'fi:212': 'end_priority', 'fi:b2': 'end_priority', 'se:b5': 'end_priority', 'no:208': 'end_priority', 'dk:b17': 'end_priority',
+    'de:307': 'end_priority', 'ch:3.04': 'end_priority', 'nl:b2': 'end_priority', 'be:b11': 'end_priority',
+    'fr:ab7': 'end_priority', 'pl:d-2': 'end_priority', 'cz:p3': 'end_priority',
+    // Speed Limits, Zones & End Speed
+    'fi:361': 'speed', 'fi:c32': 'speed', 'se:c31': 'speed', 'no:362': 'speed', 'dk:c55': 'speed',
+    'de:274': 'speed', 'at:52.10a': 'speed', 'ch:2.30': 'speed', 'nl:a1': 'speed', 'be:c43': 'speed',
+    'fr:b14': 'speed', 'es:r301': 'speed', 'it:ii.50': 'speed', 'pl:b-33': 'speed', 'cz:b20a': 'speed',
+    'gb:670': 'speed', 'ie:rus 021': 'speed', 'us:r2-1': 'speed',
+    'fi:362': 'end_speed', 'fi:c33': 'end_speed', 'se:c32': 'end_speed', 'de:278': 'end_speed',
+    'at:52.10b': 'end_speed', 'fr:b31': 'end_speed', 'fr:b33': 'end_speed',
+    'fi:363': 'zone_speed', 'fi:c34': 'zone_speed', 'se:e20': 'zone_speed', 'de:274.1': 'zone_speed',
+    'fr:b30': 'zone_speed', 'nl:a1-zb': 'zone_speed',
+    'fi:364': 'end_zone_speed', 'fi:c35': 'end_zone_speed', 'de:274.2': 'end_zone_speed',
+    // Height Limits
+    'fi:342': 'height', 'fi:c25': 'height', 'de:265': 'height', 'fr:b12': 'height', 'nl:c19': 'height',
+    // Prohibitory & Turn Restrictions
+    'fi:311': 'no_vehicles', 'fi:c1': 'no_vehicles', 'fi:391': 'no_vehicles', 'fi:c45': 'no_vehicles',
+    'se:c2': 'no_vehicles', 'no:306.0': 'no_vehicles', 'de:250': 'no_vehicles', 'at:52.1': 'no_vehicles',
+    'ch:2.01': 'no_vehicles', 'nl:c1': 'no_vehicles', 'nl:c01': 'no_vehicles', 'be:c3': 'no_vehicles',
+    'fr:b0': 'no_vehicles', 'pl:b-1': 'no_vehicles', 'cz:b1': 'no_vehicles',
+    'fi:312': 'no_motor', 'fi:c2': 'no_motor', 'no:306.1': 'no_motor', 'de:251': 'no_motor',
+    'de:253': 'no_motor', 'de:260': 'no_motor',
+    'fi:322': 'no_cycle', 'fi:c11': 'no_cycle', 'de:254': 'no_cycle', 'nl:c14': 'no_cycle',
+    'fr:b9b': 'no_cycle', 'pl:b-9': 'no_cycle',
+    'fi:323': 'no_ped', 'fi:c12': 'no_ped', 'de:259': 'no_ped', 'nl:c16': 'no_ped', 'fr:b9a': 'no_ped',
+    'fi:331': 'no_entry', 'fi:c17': 'no_entry', 'se:c1': 'no_entry', 'no:302': 'no_entry', 'dk:c19': 'no_entry',
+    'de:267': 'no_entry', 'ch:2.02': 'no_entry', 'nl:c2': 'no_entry', 'nl:c02': 'no_entry', 'be:c1': 'no_entry',
+    'fr:b1': 'no_entry', 'es:r101': 'no_entry', 'it:ii.47': 'no_entry', 'pl:b-2': 'no_entry',
+    'cz:b2': 'no_entry', 'gb:616': 'no_entry', 'ie:rus 014': 'no_entry', 'us:r5-1': 'no_entry',
+    // No Left Turn (all equivalent country codes -> shared EU "No left turn" circle)
+    'fi:332': 'no_left_turn', 'fi:c18': 'no_left_turn', 'se:c25-1': 'no_left_turn',
+    'no:330.2': 'no_left_turn', 'dk:c11.2': 'no_left_turn', 'fr:b2a': 'no_left_turn',
+    'be:c31a': 'no_left_turn', 'be:c32a': 'no_left_turn', 'es:r303': 'no_left_turn',
+    'es:r-303': 'no_left_turn', 'pl:b-21': 'no_left_turn', 'cz:b24b': 'no_left_turn',
+    'gb:613': 'no_left_turn', 'ie:rus 013': 'no_left_turn', 'us:r3-2': 'no_left_turn',
+    // No Right Turn
+    'fi:333': 'no_right_turn', 'fi:c19': 'no_right_turn', 'se:c25-2': 'no_right_turn',
+    'no:330.1': 'no_right_turn', 'dk:c11.1': 'no_right_turn', 'fr:b2b': 'no_right_turn',
+    'be:c31b': 'no_right_turn', 'be:c32b': 'no_right_turn', 'es:r302': 'no_right_turn',
+    'es:r-302': 'no_right_turn', 'pl:b-22': 'no_right_turn', 'cz:b24a': 'no_right_turn',
+    'gb:612': 'no_right_turn', 'ie:rus 012': 'no_right_turn', 'us:r3-1': 'no_right_turn',
+    // No U-Turn
+    'fi:334': 'no_u_turn', 'fi:c20': 'no_u_turn', 'se:c26': 'no_u_turn', 'no:332': 'no_u_turn',
+    'dk:c12': 'no_u_turn', 'de:272': 'no_u_turn', 'fr:b2c': 'no_u_turn', 'be:c33': 'no_u_turn',
+    'es:r304': 'no_u_turn', 'es:r-304': 'no_u_turn', 'pl:b-23': 'no_u_turn', 'cz:b25': 'no_u_turn',
+    'gb:614': 'no_u_turn', 'us:r3-4': 'no_u_turn',
+    // No Stopping / No Parking
+    'fi:371': 'no_stopping', 'fi:c37': 'no_stopping', 'se:c39': 'no_stopping', 'no:370': 'no_stopping',
+    'de:283': 'no_stopping', 'nl:e2': 'no_stopping', 'nl:e02': 'no_stopping', 'be:e3': 'no_stopping',
+    'fr:b6d': 'no_stopping', 'pl:b-36': 'no_stopping', 'cz:b28': 'no_stopping',
+    'fi:372': 'no_parking', 'fi:c38': 'no_parking', 'se:c35': 'no_parking', 'no:372': 'no_parking',
+    'de:286': 'no_parking', 'nl:e1': 'no_parking', 'nl:e01': 'no_parking', 'be:e1': 'no_parking',
+    'fr:b6a1': 'no_parking', 'pl:b-35': 'no_parking', 'cz:b29': 'no_parking',
+    'fi:373': 'zone_no_parking', 'fi:c39': 'zone_no_parking', 'de:290.1': 'zone_no_parking',
+    'fi:374': 'end_zone_no_parking', 'fi:c40': 'end_zone_no_parking', 'de:290.2': 'end_zone_no_parking',
+    // Mandatory Directions (Left Turn, Right Turn, Straight, Ahead+Left/Right, Left/Right)
+    'fi:411': 'dir:right', 'fi:d1.1': 'dir:right', 'fi:d1.2': 'dir:left',
+    'fi:412': 'dir:straight', 'fi:d1.3': 'dir:straight',
+    'fi:413': 'dir:right', 'fi:d1.4': 'dir:right', 'fi:d1.5': 'dir:left',
+    'fi:414': 'dir:ahead_right', 'fi:d1.6': 'dir:ahead_right', 'fi:d1.7': 'dir:ahead_left',
+    'fi:415': 'dir:left_right', 'fi:d1.8': 'dir:left_right', 'fi:d1.9': 'dir:ahead_left_right',
+    'fi:d1': 'dir:straight',
+    'se:d1-1': 'dir:left', 'se:d1-2': 'dir:right', 'se:d1-3': 'dir:straight',
+    'se:d1-4': 'dir:left', 'se:d1-5': 'dir:right', 'se:d1-6': 'dir:ahead_left',
+    'se:d1-7': 'dir:ahead_right', 'se:d1-8': 'dir:left_right', 'se:d1': 'dir:straight',
+    'no:402.1': 'dir:right', 'no:402.2': 'dir:left', 'no:402.3': 'dir:straight',
+    'dk:d11.1': 'dir:straight', 'dk:d11.2': 'dir:left', 'dk:d11.3': 'dir:right', 'dk:d11.4': 'dir:left_right',
+    'de:209': 'dir:right', 'de:209-10': 'dir:left', 'de:209-20': 'dir:right', 'de:209-30': 'dir:straight',
+    'de:211': 'dir:right', 'de:211-10': 'dir:left', 'de:211-20': 'dir:right',
+    'de:214': 'dir:ahead_right', 'de:214-10': 'dir:ahead_left', 'de:214-20': 'dir:ahead_right', 'de:214-30': 'dir:left_right',
+    'at:52.15a': 'dir:straight', 'at:52.15b': 'dir:right', 'at:52.15c': 'dir:left',
+    'ch:2.42': 'dir:right', 'ch:2.43': 'dir:left', 'ch:2.44': 'dir:straight',
+    'fr:b21-1': 'dir:right', 'fr:b21-2': 'dir:left', 'fr:b21b': 'dir:straight',
+    'fr:b21c1': 'dir:ahead_right', 'fr:b21c2': 'dir:ahead_left',
+    'fr:b21d1': 'dir:ahead_right', 'fr:b21d2': 'dir:ahead_left', 'fr:b21e': 'dir:left_right',
+    'nl:d4': 'dir:straight', 'nl:d5': 'dir:right', 'nl:d5l': 'dir:left', 'nl:d5r': 'dir:right',
+    'nl:d6': 'dir:ahead_right', 'nl:d7': 'dir:left_right',
+    'be:d1a': 'dir:straight', 'be:d1b': 'dir:right', 'be:d1c': 'dir:left',
+    'be:d1d': 'dir:ahead_right', 'be:d1e': 'dir:ahead_left', 'be:d1f': 'dir:left_right',
+    'es:r400a': 'dir:right', 'es:r400b': 'dir:left', 'es:r400c': 'dir:straight',
+    'es:r400d': 'dir:right', 'es:r400e': 'dir:left',
+    'es:r401a': 'dir:ahead_right', 'es:r401b': 'dir:ahead_left', 'es:r401c': 'dir:left_right',
+    'it:ii.80a': 'dir:straight', 'it:ii.80b': 'dir:right', 'it:ii.80c': 'dir:left',
+    'it:ii.81a': 'dir:left_right', 'it:ii.81b': 'dir:ahead_right', 'it:ii.81c': 'dir:ahead_left',
+    'pl:c-1': 'dir:right', 'pl:c-2': 'dir:right', 'pl:c-3': 'dir:left', 'pl:c-4': 'dir:left',
+    'pl:c-5': 'dir:straight', 'pl:c-6': 'dir:ahead_right', 'pl:c-7': 'dir:ahead_left', 'pl:c-8': 'dir:left_right',
+    'cz:c2a': 'dir:straight', 'cz:c2b': 'dir:right', 'cz:c2c': 'dir:left',
+    'cz:c2d': 'dir:ahead_right', 'cz:c2e': 'dir:ahead_left', 'cz:c2f': 'dir:left_right',
+    'gb:606': 'dir:straight', 'us:r3-5l': 'dir:left', 'us:r3-5r': 'dir:right',
+    'us:r3-7l': 'dir:left', 'us:r3-7r': 'dir:right',
+    // Keep Left / Right / Pass Either & Roundabout
+    'fi:416': 'roundabout', 'fi:d2': 'roundabout', 'se:d3': 'roundabout', 'no:406': 'roundabout', 'dk:d15': 'roundabout',
+    'de:215': 'roundabout', 'fr:ab25': 'roundabout', 'nl:d1': 'roundabout', 'es:r402': 'roundabout',
+    'it:ii.84': 'roundabout', 'pl:c-12': 'roundabout', 'gb:611.1': 'roundabout',
+    'fi:417': 'keep_right', 'fi:d3': 'keep_right', 'fi:d3.1': 'keep_right', 'fi:d3.2': 'keep_left',
+    'se:d2': 'keep_right', 'se:d2-1': 'keep_right', 'se:d2-2': 'keep_left', 'se:d2-3': 'pass_either',
+    'no:404': 'keep_right', 'no:404.1': 'keep_right', 'no:404.2': 'keep_left',
+    'de:222': 'keep_right', 'de:222-10': 'keep_left', 'de:222-20': 'keep_right',
+    'fr:b21a1': 'keep_right', 'fr:b21a2': 'keep_left',
+    'pl:c-9': 'keep_right', 'pl:c-10': 'keep_left', 'pl:c-11': 'pass_either',
+    'cz:c4a': 'keep_right', 'cz:c4b': 'keep_left', 'gb:610': 'keep_right',
+    'us:r4-7': 'keep_right', 'us:r4-8': 'keep_left', 'fi:418': 'pass_either', 'fi:d3.3': 'pass_either',
+    // Cycleways & Footpaths
+    'fi:421': 'footpath', 'fi:d4': 'footpath', 'se:d5': 'footpath', 'de:239': 'footpath',
+    'nl:g7': 'footpath', 'be:d9': 'footpath', 'fr:b22b': 'footpath', 'pl:c-16': 'footpath', 'cz:c7a': 'footpath',
+    'fi:422': 'cycle', 'fi:d5': 'cycle', 'se:d4': 'cycle', 'de:237': 'cycle', 'nl:g11': 'cycle',
+    'nl:g12a': 'cycle', 'be:d7': 'cycle', 'fr:b22a': 'cycle', 'es:r407a': 'cycle',
+    'pl:c-13': 'cycle', 'cz:c8a': 'cycle', 'gb:955': 'cycle', 'gb:956': 'cycle',
+    'fi:423': 'shared_cycle_foot', 'fi:d6': 'shared_cycle_foot', 'se:d6': 'shared_cycle_foot', 'no:522': 'shared_cycle_foot',
+    'de:240': 'shared_cycle_foot', 'at:52.17a-a': 'shared_cycle_foot', 'be:d10': 'shared_cycle_foot', 'pl:c-13/16': 'shared_cycle_foot',
+    'fi:424': 'split_cycle_ped', 'fi:d7': 'split_cycle_ped', 'fi:d7.1': 'split_cycle_ped',
+    'fi:425': 'split_ped_cycle', 'fi:d7.2': 'split_ped_cycle', 'se:d7': 'split_cycle_ped',
+    'de:241': 'split_cycle_ped', 'de:241-30': 'split_cycle_ped', 'de:241-31': 'split_ped_cycle',
+    // Pedestrian Crossing (EU Vienna E12a)
+    'fi:511': 'crossing', 'fi:e1': 'crossing', 'se:b3': 'crossing', 'no:516': 'crossing', 'dk:e17': 'crossing',
+    'de:350': 'crossing', 'de:350-10': 'crossing', 'de:350-20': 'crossing', 'de:350-40': 'crossing',
+    'at:53.2a': 'crossing', 'ch:4.11': 'crossing', 'nl:l2': 'crossing', 'nl:l02': 'crossing',
+    'be:f49': 'crossing', 'fr:c20a': 'crossing', 'es:s13': 'crossing', 'it:ii.303': 'crossing',
+    'pl:d-6': 'crossing', 'cz:ip6': 'crossing', 'us:w11-2': 'crossing',
+    // Parking, Bus, Tram, One-way, City Limit
+    'fi:521': 'parking', 'fi:e2': 'parking', 'se:e19': 'parking', 'no:552': 'parking', 'de:314': 'parking',
+    'nl:e4': 'parking', 'nl:e04': 'parking', 'fr:c1a': 'parking', 'pl:d-18': 'parking',
+    'fi:531': 'bus_stop', 'fi:e6': 'bus_stop', 'se:e22': 'bus_stop', 'no:512': 'bus_stop',
+    'de:224': 'bus_stop', 'fr:c6': 'bus_stop', 'pl:d-15': 'bus_stop', 'cz:ij4': 'bus_stop', 'cz:ij4a': 'bus_stop',
+    'fi:533': 'tram_stop', 'fi:e8': 'tram_stop',
+    'fi:541a': 'bus_lane', 'fi:541': 'bus_lane', 'fi:e9.1': 'bus_lane',
+    'fi:541b': 'bus_taxi_lane', 'fi:e9.2': 'bus_taxi_lane',
+    'fi:543a': 'tram_lane', 'fi:543': 'tram_lane', 'fi:e11.1': 'tram_lane',
+    'fi:543b': 'tram_taxi_lane', 'fi:e11.2': 'tram_taxi_lane',
+    'fi:551': 'oneway_up', 'fi:e14.1': 'oneway_up', 'fi:e14.2': 'oneway_up',
+    'de:220': 'oneway_right', 'de:220-10': 'oneway_left', 'de:220-20': 'oneway_right',
+    'fr:c12': 'oneway_up', 'nl:c3': 'oneway_up', 'pl:d-3': 'oneway_up', 'cz:ip4b': 'oneway_up',
+    'fi:571': 'city_limit', 'fi:e22': 'city_limit', 'fi:e23': 'city_limit', 'fi:kuntaraja': 'city_limit',
+    'se:e5': 'city_limit', 'dk:e55': 'city_limit', 'de:310': 'city_limit', 'at:53.17a': 'city_limit',
+    'nl:h1': 'city_limit', 'be:f1a': 'city_limit', 'fr:eb10': 'city_limit', 'pl:d-42': 'city_limit', 'cz:is12a': 'city_limit',
+    // Warnings
+    'fi:142': 'warn_roadwork', 'fi:a15': 'warn_roadwork', 'de:123': 'warn_roadwork', 'se:a20': 'warn_roadwork', 'fr:ak5': 'warn_roadwork', 'nl:j16': 'warn_roadwork',
+    'fi:151': 'warn_crossing', 'fi:a16': 'warn_crossing', 'de:133-10': 'warn_crossing', 'de:133-20': 'warn_crossing', 'se:a13': 'warn_crossing', 'nl:j22': 'warn_crossing',
+    'fi:152': 'warn_children', 'fi:a17': 'warn_children', 'de:136': 'warn_children', 'se:a14': 'warn_children', 'nl:j21': 'warn_children',
+    'fi:153': 'warn_cyclists', 'fi:a18': 'warn_cyclists', 'de:138': 'warn_cyclists', 'se:a15': 'warn_cyclists', 'nl:j24': 'warn_cyclists',
+    'fi:165': 'warn_signals', 'fi:a25': 'warn_signals', 'de:131': 'warn_signals', 'se:a18': 'warn_signals',
+    'fi:167': 'warn_tram', 'fi:a27': 'warn_tram', 'de:151': 'warn_tram', 'se:a17': 'warn_tram',
+    'fi:187': 'warn_twoway', 'fi:a22': 'warn_twoway', 'de:125': 'warn_twoway', 'se:a11': 'warn_twoway',
+    'fi:pelastustie': 'fire_lane'
+  };
+
+  function signSpecFromCanonical(canon, arg, argLow, numStr) {
+    if (!canon) return null;
+    if (canon === 'stop') return { kind: 'sign', shape: 'octagon', scaleW: 0.98, scaleH: 0.98, atlasKey: 'stop' };
+    if (canon === 'yield') return { kind: 'sign', shape: 'inv_tri', scaleW: 1.12, scaleH: 1.12, atlasKey: 'yield' };
+    if (canon === 'priority') return { kind: 'sign', shape: 'diamond', scaleW: 1.0, scaleH: 1.0, atlasKey: 'eu_prio:priority' };
+    if (canon === 'end_priority') return { kind: 'sign', shape: 'diamond', scaleW: 1.0, scaleH: 1.0, atlasKey: 'eu_prio:end_priority' };
+    if (canon === 'speed') {
+      return numStr ? { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: `speed:${Math.round(Number(numStr))}` } : null;
+    }
+    if (canon === 'end_speed') {
+      return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: `eu_prohib:end_speed:${numStr ? Math.round(Number(numStr)) : ''}` };
+    }
+    if (canon === 'zone_speed') {
+      return { kind: 'sign', shape: 'tall_rect', scaleW: 0.98, scaleH: 0.98, atlasKey: `eu_zone:speed:${numStr ? Math.round(Number(numStr)) : '40'}` };
+    }
+    if (canon === 'end_zone_speed') {
+      return { kind: 'sign', shape: 'tall_rect', scaleW: 0.98, scaleH: 0.98, atlasKey: `eu_zone:end_speed:${numStr ? Math.round(Number(numStr)) : '40'}` };
+    }
+    if (canon === 'height') {
+      return numStr ? { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: `height:${numStr}` } : null;
+    }
+    if (canon === 'no_vehicles') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_prohib:no_vehicles' };
+    if (canon === 'no_motor') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_prohib:no_motor' };
+    if (canon === 'no_cycle') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_prohib:no_cycle' };
+    if (canon === 'no_ped') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_prohib:no_ped' };
+    if (canon === 'no_entry') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'restriction:No entry' };
+    if (canon === 'no_left_turn') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'restriction:No left turn' };
+    if (canon === 'no_right_turn') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'restriction:No right turn' };
+    if (canon === 'no_u_turn') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'restriction:No u-turn' };
+    if (canon === 'no_straight') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'restriction:No straight ahead' };
+    if (canon === 'no_stopping') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_prohib:no_stopping' };
+    if (canon === 'no_parking') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_prohib:no_parking' };
+    if (canon === 'zone_no_parking') return { kind: 'sign', shape: 'tall_rect', scaleW: 0.98, scaleH: 0.98, atlasKey: 'eu_zone:no_parking' };
+    if (canon === 'end_zone_no_parking') return { kind: 'sign', shape: 'tall_rect', scaleW: 0.98, scaleH: 0.98, atlasKey: 'eu_zone:end_no_parking' };
+    if (canon.startsWith('dir:')) {
+      const dir = argLow.includes('left') && argLow.includes('right') ? 'left_right'
+        : argLow.includes('ahead') && argLow.includes('left') ? 'ahead_left'
+          : argLow.includes('ahead') && argLow.includes('right') ? 'ahead_right'
+            : argLow.includes('left') ? 'left'
+              : argLow.includes('right') ? 'right'
+                : (argLow.includes('ahead') || argLow.includes('straight')) ? 'straight'
+                  : canon.slice(4);
+      return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: `eu_mand:dir:${dir}` };
+    }
+    if (canon === 'roundabout') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_mand:roundabout' };
+    if (canon === 'keep_left' || canon === 'keep_right') {
+      const side = argLow.includes('left') ? 'left' : argLow.includes('right') ? 'right' : canon.slice(5);
+      return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: `eu_mand:keep_${side}` };
+    }
+    if (canon === 'pass_either') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_mand:pass_either' };
+    if (canon === 'footpath') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_mand:footpath' };
+    if (canon === 'cycle') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_mand:cycle' };
+    if (canon === 'shared_cycle_foot') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_mand:shared_cycle_foot' };
+    if (canon === 'split_cycle_ped') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_mand:split_cycle_ped' };
+    if (canon === 'split_ped_cycle') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_mand:split_ped_cycle' };
+    if (canon === 'crossing') return { kind: 'sign', shape: 'square', scaleW: 0.92, scaleH: 0.92, atlasKey: 'crossing' };
+    if (canon === 'parking') return { kind: 'sign', shape: 'square', scaleW: 0.92, scaleH: 0.92, atlasKey: 'eu_info:parking' };
+    if (canon === 'bus_stop') return { kind: 'sign', shape: 'square', scaleW: 0.92, scaleH: 0.92, atlasKey: 'bus_stop' };
+    if (canon === 'tram_stop') return { kind: 'sign', shape: 'square', scaleW: 0.92, scaleH: 0.92, atlasKey: 'eu_info:tram' };
+    if (canon === 'bus_lane') return { kind: 'sign', shape: 'square', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_info:bus_lane' };
+    if (canon === 'bus_taxi_lane') return { kind: 'sign', shape: 'square', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_info:bus_taxi_lane' };
+    if (canon === 'tram_lane') return { kind: 'sign', shape: 'square', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_info:tram_lane' };
+    if (canon === 'tram_taxi_lane') return { kind: 'sign', shape: 'square', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_info:tram_taxi_lane' };
+    if (canon === 'oneway_left' || canon === 'oneway_right' || canon === 'oneway_up') {
+      const dir = argLow.includes('left') ? 'left' : argLow.includes('right') ? 'right' : canon.slice(7);
+      if (dir === 'left' || dir === 'right') {
+        return { kind: 'sign', shape: 'plaque', scaleW: 1.15, scaleH: 1.15, atlasKey: `eu_info:oneway_${dir}` };
+      }
+      return { kind: 'sign', shape: 'square', scaleW: 0.92, scaleH: 0.92, atlasKey: 'eu_info:oneway_up' };
+    }
+    if (canon === 'city_limit') return { kind: 'sign', shape: 'city_limit', scaleW: 1.32, scaleH: 1.32, twinPost: true, atlasKey: `city_limit:${arg || 'CITY'}` };
+    if (canon === 'warn_curve') return { kind: 'sign', shape: 'tri', scaleW: 1.12, scaleH: 1.12, atlasKey: 'warning:Curve' };
+    if (canon === 'warn_roadwork') return { kind: 'sign', shape: 'tri', scaleW: 1.12, scaleH: 1.12, atlasKey: 'warning:Road work' };
+    if (canon === 'warn_crossing') return { kind: 'sign', shape: 'tri', scaleW: 1.12, scaleH: 1.12, atlasKey: 'warning:Crossing' };
+    if (canon === 'warn_children') return { kind: 'sign', shape: 'tri', scaleW: 1.12, scaleH: 1.12, atlasKey: 'warning:Children' };
+    if (canon === 'warn_cyclists') return { kind: 'sign', shape: 'tri', scaleW: 1.12, scaleH: 1.12, atlasKey: 'warning:Cyclists' };
+    if (canon === 'warn_signals') return { kind: 'sign', shape: 'tri', scaleW: 1.12, scaleH: 1.12, atlasKey: 'warning:Signals' };
+    if (canon === 'warn_tram') return { kind: 'sign', shape: 'tri', scaleW: 1.12, scaleH: 1.12, atlasKey: 'warning:Tram' };
+    if (canon === 'warn_rail') return { kind: 'sign', shape: 'tri', scaleW: 1.12, scaleH: 1.12, atlasKey: 'warning:Rail' };
+    if (canon === 'warn_twoway') return { kind: 'sign', shape: 'tri', scaleW: 1.12, scaleH: 1.12, atlasKey: 'warning:Two-way' };
+    if (canon === 'warn_danger') return { kind: 'sign', shape: 'tri', scaleW: 1.12, scaleH: 1.12, atlasKey: 'warning:Danger' };
+    if (canon === 'fire_lane') return { kind: 'sign', shape: 'plaque', scaleW: 1.12, scaleH: 1.12, atlasKey: 'eu_plaque:fire_lane' };
+    return null;
+  }
+
+  function classifyTrafficSignCode(rawText) {
+    const tokens = String(rawText || '').split(/[;,/]+/).map(s => s.trim()).filter(Boolean);
+    for (const tok of tokens) {
+      const pm = /^([a-z]{2}):\s*(.+)$/i.exec(tok);
+      const isBareFi = !pm && /^[a-h]\d+(?:\.\d+)?(?:\[|$)/i.test(tok);
+      if (!pm && !isBareFi) continue;
+
+      let cc = pm ? pm[1].toLowerCase() : 'fi';
+      if (cc === 'uk') cc = 'gb';
+      const stripped = (pm ? pm[2] : tok).trim();
+      const bm = /^([^\[\]]+?)(?:\[([^\]]*)\])?$/.exec(stripped);
+      if (!bm) continue;
+
+      const code = bm[1].trim().toLowerCase().replace(/\s+/g, ' ');
+      const arg = (bm[2] || '').trim();
+      const argLow = arg.toLowerCase();
+      const numMatch = /(\d+(?:[.,]\d+)?)/.exec(arg);
+      let numStr = numMatch ? numMatch[1].replace(',', '.') : '';
+
+      const lookupCc = (country, c) => {
+        let canon = TRAFFIC_SIGN_CODES[`${country}:${c}`];
+        if (!canon && country === 'sk') canon = TRAFFIC_SIGN_CODES[`cz:${c}`];
+        return canon || null;
+      };
+
+      let canon = lookupCc(cc, code);
+      if (!canon) {
+        const zb = /^(.+?)-(\d+)-zb$/.exec(code);
+        if (zb) {
+          canon = lookupCc(cc, `${zb[1]}-zb`);
+          if (canon && !numStr) numStr = zb[2];
+        }
+      }
+      if (!canon) {
+        const hm = /^(.+?)-(\d+)$/.exec(code);
+        if (hm) {
+          canon = lookupCc(cc, hm[1]);
+          if (canon && !numStr) {
+            const val = Number(hm[2]);
+            numStr = (cc === 'se' && (hm[1] === 'c31' || hm[1] === 'c32') && val >= 2 && val <= 14)
+              ? String(val * 10)
+              : hm[2];
+          }
+        }
+      }
+      if (!canon && cc === 'fi') {
+        if (/^(11[1-6]|a[1-3])$/.test(code)) canon = 'warn_curve';
+        else if (/^(17[1-7]|a(?:29|3[0-2]))$/.test(code)) canon = 'warn_rail';
+        else if (/^(1\d\d|a\d+)$/.test(code)) canon = 'warn_danger';
+        else if (/^(8\d\d|h\d)/.test(code) || code.includes('siirtokehotus')) {
+          const text = arg || (code.includes('siirtokehotus') ? 'SIIRTOKEHOTUS' : stripped.toUpperCase());
+          return { kind: 'sign', shape: 'plaque', scaleW: 1.05, scaleH: 1.05, atlasKey: `eu_plaque:text:${text}` };
+        }
+      }
+
+      const spec = signSpecFromCanonical(canon, arg, argLow, numStr);
+      if (spec) return spec;
+      if (pm && cc === 'fi') {
+        return { kind: 'sign', shape: 'square', scaleW: 0.94, scaleH: 0.94, atlasKey: `sign:${stripped}` };
+      }
+    }
+    return null;
+  }
+
+  function classifySignText(rawText, fullAppearance) {
+    const t = String(rawText || '').trim();
+    const pipeIdx = t.indexOf('|');
+    const main = (pipeIdx >= 0 ? t.slice(0, pipeIdx) : t).trim();
+    const sub = (pipeIdx >= 0 ? t.slice(pipeIdx + 1) : '').trim();
+    const mLow = main.toLowerCase();
+
+    const codeSpec = classifyTrafficSignCode(main) || classifyTrafficSignCode(t);
+    if (codeSpec) return codeSpec;
+
+    if (/city[_\s-]?limit|built[_\s-]?up/.test(mLow)) {
+      return { kind: 'sign', shape: 'city_limit', scaleW: 1.32, scaleH: 1.32, twinPost: true, atlasKey: 'city_limit:' + sub };
+    }
+    if (/\bstop\b/.test(mLow)) return { kind: 'sign', shape: 'octagon', scaleW: 0.98, scaleH: 0.98, atlasKey: 'stop' };
+    if (/\b(give[_\s-]?way|yield)\b/.test(mLow)) return { kind: 'sign', shape: 'inv_tri', scaleW: 1.12, scaleH: 1.12, atlasKey: 'yield' };
+    if (/no[_\s-]?entry/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'restriction:No entry' };
+    if (/no[_\s-]?left[_\s-]?turn/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'restriction:No left turn' };
+    if (/no[_\s-]?right[_\s-]?turn/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'restriction:No right turn' };
+    if (/no[_\s-]?u[_\s-]?turn/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'restriction:No u-turn' };
+    if (/no[_\s-]?straight/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'restriction:No straight ahead' };
+    if (/no[_\s-]?stopping/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_prohib:no_stopping' };
+    if (/no[_\s-]?parking/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_prohib:no_parking' };
+    if (/no[_\s-]?(?:bicycles?|cycling|cyclists?)/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_prohib:no_cycle' };
+    if (/no[_\s-]?pedestrians?/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_prohib:no_ped' };
+    if (/(?:pedestrian|zebra)[_\s-]?crossing/.test(mLow)) return { kind: 'sign', shape: 'square', scaleW: 0.92, scaleH: 0.92, atlasKey: 'crossing' };
+    if (/roundabout/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_mand:roundabout' };
+    if (/keep[_\s-]?left/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_mand:keep_left' };
+    if (/keep[_\s-]?right/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_mand:keep_right' };
+    if (/(?:turn[_\s-]?left|left[_\s-]?turn|mandatory[_\s-]?left)/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_mand:dir:left' };
+    if (/(?:turn[_\s-]?right|right[_\s-]?turn|mandatory[_\s-]?right)/.test(mLow)) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: 'eu_mand:dir:right' };
+    if (/one[_\s-]?way.*left/.test(mLow)) return { kind: 'sign', shape: 'plaque', scaleW: 1.15, scaleH: 1.15, atlasKey: 'eu_info:oneway_left' };
+    if (/one[_\s-]?way.*right/.test(mLow)) return { kind: 'sign', shape: 'plaque', scaleW: 1.15, scaleH: 1.15, atlasKey: 'eu_info:oneway_right' };
+    if (/one[_\s-]?way/.test(mLow)) return { kind: 'sign', shape: 'square', scaleW: 0.92, scaleH: 0.92, atlasKey: 'eu_info:oneway_up' };
+    if (/priority[_\s-]?road/.test(mLow)) return { kind: 'sign', shape: 'diamond', scaleW: 1.0, scaleH: 1.0, atlasKey: 'eu_prio:priority' };
+    const hm = /(?:maxheight|height)[^\d]*(\d+(?:\.\d+)?)/i.exec(t);
+    if (hm) return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: `height:${hm[1]}` };
+    const sm = /(?:maxspeed|speed|274)[:=\s-]*(\d{1,3})/i.exec(t);
+    if (sm && Number(sm[1]) > 0 && Number(sm[1]) <= 200) {
+      return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: `speed:${Number(sm[1])}` };
+    }
+    return { kind: 'sign', shape: 'square', scaleW: 1.0, scaleH: 1.0, atlasKey: fullAppearance };
+  }
+
+  function classifyRoadObject(appearance = 'stop') {
+    const raw = String(appearance || 'stop').trim();
+    if (raw === 'bench') return { kind: 'bench', atlasKey: null };
+    if (raw === 'signal') return { kind: 'signal', atlasKey: null };
+    if (raw === 'stop') return { kind: 'sign', shape: 'octagon', scaleW: 0.98, scaleH: 0.98, atlasKey: 'stop' };
+    if (raw === 'yield') return { kind: 'sign', shape: 'inv_tri', scaleW: 1.12, scaleH: 1.12, atlasKey: 'yield' };
+    if (/^speed:[1-9]\d{0,2}( mph)?$/.test(raw)) {
+      return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: raw };
+    }
+    if (raw === 'street_lamp') return { kind: 'street_lamp', atlasKey: null };
+    if (raw === 'bus_stop' || raw === 'platform') return { kind: 'bus_stop', atlasKey: 'bus_stop' };
+    if (raw === 'bus_station' || raw === 'shelter') return { kind: 'shelter', isBus: raw === 'bus_station', atlasKey: raw === 'bus_station' ? 'bus_stop' : null };
+    if (raw === 'crossing') return { kind: 'sign', shape: 'square', scaleW: 0.92, scaleH: 0.92, beacon: true, atlasKey: 'crossing' };
+    if (raw === 'rail_crossing') return { kind: 'rail_crossing', atlasKey: null };
+    if (raw === 'milestone') return { kind: 'milestone', atlasKey: null };
+    if (raw === 'speed_camera') return { kind: 'speed_camera', atlasKey: null };
+    if (raw === 'bicycle_parking') return { kind: 'bicycle_parking', atlasKey: 'bicycle_parking' };
+    if (raw === 'drinking_water') return { kind: 'drinking_water', atlasKey: null };
+    if (raw === 'telephone') return { kind: 'telephone', variant: 'phone', atlasKey: null };
+    if (raw === 'emergency_access_point') return { kind: 'telephone', variant: 'sos', atlasKey: null };
+    if (raw === 'waste_basket') return { kind: 'waste_basket', atlasKey: null };
+    if (raw === 'fire_hydrant') return { kind: 'hydrant', atlasKey: null };
+    if (raw === 'information') return { kind: 'information', label: '', atlasKey: 'information:' };
+    if (raw === 'viewpoint') return { kind: 'viewpoint', label: '', atlasKey: 'viewpoint:' };
+
+    const split = raw.indexOf(':');
+    if (split > 0) {
+      const prefix = raw.slice(0, split).toLowerCase();
+      const body = raw.slice(split + 1).trim();
+      const pipeIdx = body.indexOf('|');
+      const head = (pipeIdx >= 0 ? body.slice(0, pipeIdx) : body).trim();
+      const headLow = head.toLowerCase();
+      const sub = (pipeIdx >= 0 ? body.slice(pipeIdx + 1) : '').trim();
+
+      if (prefix === 'route') return { kind: 'sign', shape: 'route', scaleW: 1.08, scaleH: 1.08, atlasKey: raw };
+      if (prefix === 'restriction') return { kind: 'sign', shape: 'circle', scaleW: 0.94, scaleH: 0.94, atlasKey: raw };
+      if (prefix === 'warning') {
+        if (headLow === 'tunnel') return { kind: 'sign', shape: 'square', scaleW: 0.94, scaleH: 0.94, atlasKey: raw };
+        if (headLow === 'rail crossing') return { kind: 'rail_crossing', atlasKey: null };
+        return { kind: 'sign', shape: 'tri', scaleW: 1.12, scaleH: 1.12, atlasKey: raw };
+      }
+      if (prefix === 'city_limit') {
+        return { kind: 'sign', shape: 'city_limit', scaleW: 1.32, scaleH: 1.32, twinPost: true, atlasKey: 'city_limit:' + body };
+      }
+      if (prefix === 'height_restrictor') {
+        return { kind: 'height_restrictor', label: body, atlasKey: 'height:' + body };
+      }
+      if (prefix === 'information') return { kind: 'information', label: body, atlasKey: 'information:' + body };
+      if (prefix === 'viewpoint') return { kind: 'viewpoint', label: body, atlasKey: 'viewpoint:' + body };
+      if (prefix === 'sign') return classifySignText(body, raw);
+      if (prefix === 'transit') return { kind: 'bus_stop', atlasKey: 'bus_stop:' + sub };
+      if (prefix === 'barrier') {
+        if (/height/.test(headLow)) return { kind: 'height_restrictor', label: sub, atlasKey: 'height:' + sub };
+        if (/swing|gate/.test(headLow)) return { kind: 'barrier', variant: 'gate', atlasKey: null };
+        if (/wall/.test(headLow)) return { kind: 'barrier', variant: 'wall', atlasKey: null };
+        if (/fence/.test(headLow)) return { kind: 'barrier', variant: 'fence', atlasKey: null };
+        if (/hedge/.test(headLow)) return { kind: 'barrier', variant: 'hedge', atlasKey: null };
+        if (/cycle/.test(headLow)) return { kind: 'barrier', variant: 'cycle_barrier', atlasKey: null };
+        if (/block|jersey/.test(headLow)) return { kind: 'barrier', variant: 'block', atlasKey: null };
+        return { kind: 'barrier', variant: 'bollard', atlasKey: null };
+      }
+      if (prefix === 'traffic_calming') {
+        if (/rumble/.test(headLow)) return { kind: 'traffic_calming', variant: 'rumble_strip', atlasKey: null };
+        if (/chicane|island/.test(headLow)) return { kind: 'traffic_calming', variant: 'island', atlasKey: null };
+        return { kind: 'traffic_calming', variant: 'hump', atlasKey: null };
+      }
+      if (prefix === 'emergency') {
+        if (/hydrant/.test(headLow)) return { kind: 'hydrant', atlasKey: null };
+        if (/phone/.test(headLow)) return { kind: 'telephone', variant: 'sos', atlasKey: null };
+        return { kind: 'emergency_box', atlasKey: null };
+      }
+      if (prefix === 'prop') return classifyRoadObject(body);
+      if (prefix === 'guide') {
+        if (/^[→←↑↶]/.test(head)) {
+          return { kind: 'sign', shape: 'guide', scaleW: 1.75, scaleH: 1.75, twinPost: true, atlasKey: raw };
+        }
+        if (headLow === 'street lamp') return { kind: 'street_lamp', atlasKey: null };
+        if (headLow === 'bus stop' || headLow === 'platform' || headLow.startsWith('transit ')) {
+          return { kind: 'bus_stop', atlasKey: 'bus_stop:' + sub };
+        }
+        if (headLow === 'bus station' || headLow === 'shelter') {
+          return { kind: 'shelter', isBus: headLow === 'bus station', atlasKey: headLow === 'bus station' ? 'bus_stop:' + sub : null };
+        }
+        if (headLow === 'crossing') return { kind: 'sign', shape: 'square', scaleW: 0.92, scaleH: 0.92, beacon: true, atlasKey: 'crossing' };
+        if (headLow === 'rail crossing') return { kind: 'rail_crossing', atlasKey: null };
+        if (headLow === 'milestone') return { kind: 'milestone', atlasKey: null };
+        if (headLow === 'speed camera') return { kind: 'speed_camera', atlasKey: null };
+        if (headLow === 'emergency access point') return { kind: 'telephone', variant: 'sos', atlasKey: null };
+        if (headLow === 'bicycle parking') return { kind: 'bicycle_parking', atlasKey: 'bicycle_parking' };
+        if (headLow === 'drinking water') return { kind: 'drinking_water', atlasKey: null };
+        if (headLow === 'telephone') return { kind: 'telephone', variant: 'phone', atlasKey: null };
+        if (headLow === 'waste basket') return { kind: 'waste_basket', atlasKey: null };
+        if (headLow === 'information') return { kind: 'information', label: sub, atlasKey: 'information:' + sub };
+        if (headLow === 'viewpoint') return { kind: 'viewpoint', label: sub, atlasKey: 'viewpoint:' + sub };
+        if (headLow.startsWith('barrier ')) return classifyRoadObject('barrier:' + body.slice(8));
+        if (headLow.startsWith('traffic calming ')) return classifyRoadObject('traffic_calming:' + body.slice(16));
+        if (headLow.startsWith('emergency ')) return classifyRoadObject('emergency:' + body.slice(10));
+        if (headLow.startsWith('sign ') || headLow === 'directional traffic sign') {
+          return classifySignText(headLow.startsWith('sign ') ? body.slice(5) : body, raw);
+        }
+        const codeBody = classifyTrafficSignCode(body);
+        if (codeBody) return codeBody;
+        return { kind: 'sign', shape: 'guide', scaleW: 1.55, scaleH: 1.55, twinPost: true, atlasKey: raw };
+      }
+      const directCode = classifyTrafficSignCode(raw);
+      if (directCode) return directCode;
+    }
+    return { kind: 'sign', shape: 'guide', scaleW: 1.4, scaleH: 1.4, twinPost: false, atlasKey: raw };
+  }
+
+  function roadObjectAtlasKey(appearance) {
+    return classifyRoadObject(appearance).atlasKey;
+  }
+
+  function roadSignOutline(shape) {
+    if (shape === 'route' || shape === 'city_limit' || shape === 'guide') {
+      return [[-0.38, 0.22], [0.38, 0.22], [0.38, -0.22], [-0.38, -0.22]];
+    }
+    if (shape === 'plaque') {
+      return [[-0.38, 0.18], [0.38, 0.18], [0.38, -0.18], [-0.38, -0.18]];
+    }
+    if (shape === 'tall_rect') {
+      return [[-0.28, 0.36], [0.28, 0.36], [0.28, -0.36], [-0.28, -0.36]];
+    }
+    if (shape === 'square') {
+      return [[-0.35, 0.35], [0.35, 0.35], [0.35, -0.35], [-0.35, -0.35]];
+    }
+    if (shape === 'diamond') {
+      return [[0, 0.36], [0.36, 0], [0, -0.36], [-0.36, 0]];
+    }
+    if (shape === 'inv_tri') return [[-0.38, 0.30], [0.38, 0.30], [0, -0.36]];
+    if (shape === 'tri') return [[0, 0.36], [0.38, -0.30], [-0.38, -0.30]];
+    const count = shape === 'octagon' ? 8 : 32;
+    return Array.from({ length: count }, (_, i) => {
+      const angle = -(i + 0.5) * 2 * Math.PI / count;
+      return [0.38 * Math.cos(angle), 0.38 * Math.sin(angle)];
+    });
+  }
+
+  function drawSignPolygon(ctx, outline, scaleRatio, fillColor, strokeColor, lineW) {
+    ctx.beginPath();
+    for (let i = 0; i < outline.length; i++) {
+      const px = 80 + outline[i][0] * scaleRatio * 200;
+      const py = 80 - outline[i][1] * scaleRatio * 200;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    if (fillColor) {
+      ctx.fillStyle = fillColor;
+      ctx.fill();
+    }
+    if (strokeColor) {
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = lineW || 4;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+    }
+  }
+
+  function drawPedestrianGlyph(ctx, cx, cy, s, color) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(s, s);
+    ctx.fillStyle = color;
+    ctx.strokeStyle = color;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.arc(0, -24, 6.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = 6.5;
+    ctx.beginPath();
+    ctx.moveTo(0, -16); ctx.lineTo(-1, 6);
+    ctx.moveTo(-1, 6); ctx.lineTo(-11, 28);
+    ctx.moveTo(-1, 6); ctx.lineTo(11, 28);
+    ctx.stroke();
+    ctx.lineWidth = 4.8;
+    ctx.beginPath();
+    ctx.moveTo(-13, -2); ctx.lineTo(0, -13); ctx.lineTo(13, 0);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawBicycleGlyph(ctx, cx, cy, s, color) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(s, s);
+    ctx.strokeStyle = color;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 3.8;
+    ctx.beginPath(); ctx.arc(-18, 9, 10.5, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(18, 9, 10.5, 0, Math.PI * 2); ctx.stroke();
+    ctx.lineWidth = 3.4;
+    ctx.beginPath();
+    ctx.moveTo(-18, 9); ctx.lineTo(-5, -8); ctx.lineTo(13, -8); ctx.lineTo(18, 9);
+    ctx.moveTo(-5, -8); ctx.lineTo(1, 9); ctx.lineTo(-18, 9);
+    ctx.moveTo(1, 9); ctx.lineTo(13, -8);
+    ctx.moveTo(-8, -11); ctx.lineTo(-2, -11);
+    ctx.moveTo(11, -13); ctx.lineTo(17, -13);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawCarGlyph(ctx, cx, cy, s, color) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(s, s);
+    ctx.fillStyle = color;
+    drawRoundedRectPath(ctx, -20, -16, 40, 18, 6);
+    ctx.fill();
+    drawRoundedRectPath(ctx, -26, -2, 52, 16, 4);
+    ctx.fill();
+    ctx.fillRect(-22, 13, 10, 6);
+    ctx.fillRect(12, 13, 10, 6);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(-15, -12, 30, 9);
+    ctx.beginPath(); ctx.arc(-17, 6, 3.8, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(17, 6, 3.8, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawTramGlyph(ctx, cx, cy, s, color) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(s, s);
+    ctx.fillStyle = color;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-7, -28); ctx.lineTo(0, -21); ctx.lineTo(7, -28);
+    ctx.moveTo(-10, -28); ctx.lineTo(10, -28);
+    ctx.stroke();
+    drawRoundedRectPath(ctx, -16, -20, 32, 36, 5);
+    ctx.fill();
+    ctx.fillStyle = '#0f4c9a';
+    ctx.fillRect(-11, -14, 22, 13);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.arc(0, 8, 3.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.moveTo(-12, 17); ctx.lineTo(-18, 26); ctx.lineTo(-12, 26); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(12, 17); ctx.lineTo(18, 26); ctx.lineTo(12, 26); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawStemArrow(ctx, x1, y1, x2, y2, lw, headLen, headW, color) {
+    const dx = x2 - x1, dy = y2 - y1;
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len, uy = dy / len;
+    const px = -uy, py = ux;
+    const bx = x2 - ux * headLen, by = y2 - uy * headLen;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = lw;
+    ctx.lineCap = 'butt';
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(bx, by);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(bx + px * headW, by + py * headW);
+    ctx.lineTo(bx - px * headW, by - py * headW);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function paintRoadSign(ctx, atlasKey) {
+    const red = '#c8141c';
+    const euBlue = '#0f4c9a';
+    const euGreen = '#006b45';
+    const dark = '#16181c';
+
+    // Exact EU Stop (B2a)
+    if (atlasKey === 'stop') {
+      const oct = roadSignOutline('octagon');
+      ctx.fillStyle = red;
+      ctx.fillRect(0, 0, 160, 160);
+      drawSignPolygon(ctx, oct, 0.90, red, '#ffffff', 5.5);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '900 46px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('STOP', 80, 82, 114);
+      return;
+    }
+
+    // Exact EU Yield / Give Way (B1)
+    if (atlasKey === 'yield') {
+      const tri = roadSignOutline('inv_tri');
+      ctx.fillStyle = red;
+      ctx.fillRect(0, 0, 160, 160);
+      drawSignPolygon(ctx, tri, 0.96, red, '#ffffff', 3);
+      ctx.save();
+      ctx.translate(0, -6);
+      drawSignPolygon(ctx, tri, 0.68, '#ffffff');
+      ctx.restore();
+      return;
+    }
+
+    // EU Speed Limit (C14)
+    if (atlasKey.startsWith('speed:')) {
+      const label = atlasKey.slice(6);
+      const isMph = label.endsWith(' mph');
+      const digits = label.replace(' mph', '');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, 160, 160);
+      ctx.beginPath();
+      ctx.arc(80, 80, 74, 0, Math.PI * 2);
+      ctx.fillStyle = red;
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(80, 80, 58, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.fillStyle = dark;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = `900 ${digits.length > 2 ? 56 : 74}px system-ui, sans-serif`;
+      ctx.fillText(digits, 80, isMph ? 70 : 82, 102);
+      if (isMph) {
+        ctx.font = '800 18px system-ui, sans-serif';
+        ctx.fillText('mph', 80, 108);
+      }
+      return;
+    }
+
+    // EU Height Limit (C17)
+    if (atlasKey.startsWith('height:')) {
+      const val = atlasKey.slice(7).trim();
+      const label = val ? (/m$/i.test(val) ? val : `${val}m`) : 'MAX H';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, 160, 160);
+      ctx.beginPath();
+      ctx.arc(80, 80, 74, 0, Math.PI * 2);
+      ctx.fillStyle = red;
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(80, 80, 58, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.fillStyle = dark;
+      ctx.beginPath();
+      ctx.moveTo(68, 28); ctx.lineTo(92, 28); ctx.lineTo(80, 44); ctx.closePath(); ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(68, 132); ctx.lineTo(92, 132); ctx.lineTo(80, 116); ctx.closePath(); ctx.fill();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = `900 ${label.length > 4 ? 32 : 40}px system-ui, sans-serif`;
+      ctx.fillText(label, 80, 81, 96);
+      return;
+    }
+
+    // EU Prohibitory & Turn Restrictions (C1a / C11 / C12)
+    if (atlasKey.startsWith('restriction:')) {
+      const text = atlasKey.slice(12).trim();
+      const low = text.toLowerCase();
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, 160, 160);
+      if (low === 'no entry') {
+        ctx.beginPath();
+        ctx.arc(80, 80, 74, 0, Math.PI * 2);
+        ctx.fillStyle = red;
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(26, 68, 108, 24);
+        return;
+      }
+      ctx.beginPath();
+      ctx.arc(80, 80, 74, 0, Math.PI * 2);
+      ctx.fillStyle = red;
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(80, 80, 58, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.strokeStyle = dark;
+      ctx.fillStyle = dark;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      if (low === 'no right turn' || low === 'no left turn') {
+        const dir = low === 'no right turn' ? 1 : -1;
+        ctx.lineWidth = 12;
+        ctx.beginPath();
+        ctx.moveTo(80 - 16 * dir, 118);
+        ctx.lineTo(80 - 16 * dir, 72);
+        ctx.quadraticCurveTo(80 - 16 * dir, 56, 80, 56);
+        ctx.lineTo(80 + 26 * dir, 56);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(80 + 40 * dir, 56);
+        ctx.lineTo(80 + 18 * dir, 40);
+        ctx.lineTo(80 + 18 * dir, 72);
+        ctx.closePath();
+        ctx.fill();
+      } else if (low === 'no u-turn') {
+        ctx.lineWidth = 11;
+        ctx.beginPath();
+        ctx.moveTo(60, 112);
+        ctx.lineTo(60, 62);
+        ctx.arc(80, 62, 20, Math.PI, 0, false);
+        ctx.lineTo(100, 96);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(100, 114);
+        ctx.lineTo(85, 92);
+        ctx.lineTo(115, 92);
+        ctx.closePath();
+        ctx.fill();
+      } else if (low === 'no straight ahead') {
+        ctx.lineWidth = 12;
+        ctx.beginPath();
+        ctx.moveTo(80, 118);
+        ctx.lineTo(80, 54);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(80, 36);
+        ctx.lineTo(62, 60);
+        ctx.lineTo(98, 60);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = 'bold 20px system-ui, sans-serif';
+        ctx.fillText(text, 80, 80, 104);
+      }
+      // Red diagonal slash
+      ctx.strokeStyle = red;
+      ctx.lineWidth = 12;
+      ctx.beginPath();
+      ctx.moveTo(35, 35);
+      ctx.lineTo(125, 125);
+      ctx.stroke();
+      return;
+    }
+
+    // EU Warnings (Type A upright triangle, or E11a blue square for Tunnel)
+    if (atlasKey.startsWith('warning:')) {
+      const label = atlasKey.slice(8).trim();
+      const low = label.toLowerCase();
+      if (low === 'tunnel') {
+        ctx.fillStyle = euBlue;
+        ctx.fillRect(0, 0, 160, 160);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 5;
+        ctx.strokeRect(14, 14, 132, 132);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(28, 34, 104, 92);
+        ctx.fillStyle = dark;
+        ctx.beginPath();
+        ctx.moveTo(42, 122);
+        ctx.lineTo(42, 78);
+        ctx.arc(80, 78, 38, Math.PI, 0, false);
+        ctx.lineTo(118, 122);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(58, 122); ctx.lineTo(72, 92);
+        ctx.moveTo(102, 122); ctx.lineTo(88, 92);
+        ctx.stroke();
+        return;
+      }
+      const tri = roadSignOutline('tri');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, 160, 160);
+      drawSignPolygon(ctx, tri, 0.98, red, '#ffffff', 3);
+      ctx.save();
+      ctx.translate(0, 8);
+      drawSignPolygon(ctx, tri, 0.68, '#ffffff');
+      ctx.restore();
+      ctx.fillStyle = dark;
+      ctx.strokeStyle = dark;
+      if (low.includes('road work') || low.includes('construction')) {
+        // Vienna A16 worker + shovel + gravel pile
+        ctx.beginPath();
+        ctx.moveTo(74, 124); ctx.lineTo(118, 124); ctx.lineTo(100, 104); ctx.lineTo(86, 108); ctx.closePath(); ctx.fill();
+        ctx.beginPath(); ctx.arc(68, 76, 7.5, 0, Math.PI * 2); ctx.fill();
+        ctx.lineWidth = 7; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(68, 86); ctx.lineTo(64, 106); ctx.lineTo(54, 124); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(64, 106); ctx.lineTo(76, 124); ctx.stroke();
+        ctx.lineWidth = 5;
+        ctx.beginPath(); ctx.moveTo(66, 90); ctx.lineTo(86, 100); ctx.lineTo(94, 110); ctx.stroke();
+      } else if (low.includes('bridge')) {
+        // Hump / narrow bridge arch
+        ctx.fillRect(46, 114, 68, 8);
+        ctx.beginPath();
+        ctx.moveTo(46, 114); ctx.lineTo(52, 94); ctx.lineTo(108, 94); ctx.lineTo(114, 114); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath(); ctx.arc(80, 114, 16, Math.PI, 0, false); ctx.fill();
+      } else if (low.includes('child')) {
+        drawPedestrianGlyph(ctx, 71, 102, 0.56, dark);
+        drawPedestrianGlyph(ctx, 91, 107, 0.45, dark);
+      } else if (low.includes('cyclist') || low.includes('cycle')) {
+        drawBicycleGlyph(ctx, 80, 102, 0.72, dark);
+      } else if (low.includes('crossing') || low.includes('pedestrian')) {
+        drawPedestrianGlyph(ctx, 80, 99, 0.58, dark);
+        for (const sx of [56, 70, 84, 98]) ctx.fillRect(sx, 120, 8, 5);
+      } else if (low.includes('tram')) {
+        drawTramGlyph(ctx, 80, 102, 0.72, dark);
+      } else if (low.includes('signal')) {
+        ctx.fillRect(72, 74, 16, 44);
+        for (const [cy, col] of [[83, red], [96, '#eab308'], [109, '#16a34a']]) {
+          ctx.fillStyle = col;
+          ctx.beginPath(); ctx.arc(80, cy, 4.5, 0, Math.PI * 2); ctx.fill();
+        }
+      } else if (low.includes('two-way')) {
+        drawStemArrow(ctx, 70, 118, 70, 80, 5.5, 11, 8, dark);
+        drawStemArrow(ctx, 90, 80, 90, 118, 5.5, 11, 8, dark);
+      } else if (low.includes('curve')) {
+        ctx.lineWidth = 8; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(72, 120); ctx.lineTo(72, 102); ctx.quadraticCurveTo(72, 86, 92, 82);
+        ctx.stroke();
+        drawStemArrow(ctx, 82, 85, 96, 78, 7, 11, 8, dark);
+      } else if (low.includes('rail')) {
+        ctx.lineWidth = 6;
+        ctx.beginPath();
+        ctx.moveTo(64, 78); ctx.lineTo(64, 120);
+        ctx.moveTo(96, 78); ctx.lineTo(96, 120);
+        for (const ry of [86, 98, 110]) { ctx.moveTo(57, ry); ctx.lineTo(103, ry); }
+        ctx.stroke();
+      } else {
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = '900 54px system-ui, sans-serif';
+        ctx.fillText('!', 80, 98);
+      }
+      return;
+    }
+
+    // EU / Swedish Pedestrian Crossing (Vienna E12a / SE:B3)
+    if (atlasKey === 'crossing') {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, 160, 160);
+      ctx.fillStyle = euBlue;
+      drawRoundedRectPath(ctx, 14, 14, 132, 132, 5);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(80, 17);
+      ctx.lineTo(143, 132);
+      ctx.lineTo(17, 132);
+      ctx.closePath();
+      ctx.fill();
+
+      // Perspective-slanted crosswalk stripes along triangle base
+      ctx.fillStyle = dark;
+      for (const [tx0, tx1, bx0, bx1] of [
+        [39, 50, 33, 46],
+        [58, 69, 56, 68],
+        [86, 97, 88, 100],
+        [109, 120, 114, 127]
+      ]) {
+        ctx.beginPath();
+        ctx.moveTo(tx0, 115);
+        ctx.lineTo(tx1, 115);
+        ctx.lineTo(bx1, 128);
+        ctx.lineTo(bx0, 128);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Left-facing side-profile walking pedestrian silhouette
+      ctx.beginPath();
+      ctx.ellipse(78, 42, 6.2, 7.6, -0.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(76, 48);
+      ctx.lineTo(83, 48);
+      ctx.lineTo(86, 55);
+      ctx.lineTo(91, 61);
+      ctx.lineTo(95, 76);
+      ctx.lineTo(91, 84);
+      ctx.lineTo(87, 74);
+      ctx.lineTo(87, 86);
+      ctx.lineTo(91, 98);
+      ctx.lineTo(101, 109);
+      ctx.lineTo(98, 116);
+      ctx.lineTo(84, 104);
+      ctx.lineTo(79, 92);
+      ctx.lineTo(62, 116);
+      ctx.lineTo(52, 113);
+      ctx.lineTo(54, 110);
+      ctx.lineTo(59, 111);
+      ctx.lineTo(75, 80);
+      ctx.lineTo(73, 64);
+      ctx.lineTo(66, 75);
+      ctx.lineTo(61, 72);
+      ctx.lineTo(71, 56);
+      ctx.closePath();
+      ctx.fill();
+      return;
+    }
+
+    // EU Bus Stop Badge
+    if (atlasKey === 'bus_stop' || atlasKey.startsWith('bus_stop:')) {
+      ctx.fillStyle = euBlue;
+      ctx.fillRect(0, 0, 160, 160);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 5;
+      ctx.strokeRect(14, 14, 132, 132);
+      ctx.fillStyle = '#ffffff';
+      drawRoundedRectPath(ctx, 42, 34, 76, 72, 12);
+      ctx.fill();
+      ctx.fillStyle = euBlue;
+      ctx.fillRect(50, 44, 60, 28);
+      ctx.fillRect(52, 84, 12, 10);
+      ctx.fillRect(96, 84, 12, 10);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(52, 104, 12, 10);
+      ctx.fillRect(96, 104, 12, 10);
+      ctx.font = '900 18px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('BUS', 80, 130);
+      return;
+    }
+
+    // EU Cycle Parking Sign
+    if (atlasKey === 'bicycle_parking') {
+      ctx.fillStyle = euBlue;
+      ctx.fillRect(0, 0, 160, 160);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 5;
+      ctx.strokeRect(14, 14, 132, 132);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '900 44px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('P', 80, 48);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 4.5;
+      ctx.beginPath(); ctx.arc(54, 112, 14, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(106, 112, 14, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(54, 112); ctx.lineTo(74, 92); ctx.lineTo(98, 92); ctx.lineTo(106, 112);
+      ctx.moveTo(74, 92); ctx.lineTo(80, 112); ctx.lineTo(54, 112);
+      ctx.stroke();
+      return;
+    }
+
+    // EU City Limit (Town Entry Board)
+    if (atlasKey.startsWith('city_limit:')) {
+      const town = atlasKey.slice(11).trim();
+      ctx.fillStyle = '#fafafa';
+      ctx.fillRect(0, 0, 160, 160);
+      ctx.strokeStyle = dark;
+      ctx.lineWidth = 4;
+      ctx.strokeRect(7, 39, 146, 82);
+      ctx.fillStyle = dark;
+      // Compact EU town skyline silhouette
+      ctx.fillRect(36, 56, 16, 14);
+      ctx.beginPath(); ctx.moveTo(34, 56); ctx.lineTo(44, 46); ctx.lineTo(54, 56); ctx.closePath(); ctx.fill();
+      ctx.fillRect(60, 52, 12, 18);
+      ctx.beginPath(); ctx.moveTo(60, 52); ctx.lineTo(66, 42); ctx.lineTo(72, 52); ctx.closePath(); ctx.fill();
+      ctx.fillRect(80, 58, 22, 12);
+      ctx.fillRect(108, 54, 16, 16);
+      ctx.beginPath(); ctx.moveTo(106, 54); ctx.lineTo(116, 46); ctx.lineTo(126, 54); ctx.closePath(); ctx.fill();
+      ctx.fillRect(24, 71, 112, 2.5);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = `900 ${town.length > 10 ? 22 : 28}px system-ui, sans-serif`;
+      ctx.fillText(town || 'TOWN', 80, 97, 134);
+      return;
+    }
+
+    // Trailhead Information Board Texture
+    if (atlasKey.startsWith('information:')) {
+      const title = atlasKey.slice(12).trim();
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(0, 0, 160, 160);
+      ctx.fillStyle = euBlue;
+      ctx.fillRect(6, 36, 148, 28);
+      ctx.beginPath(); ctx.arc(24, 50, 10, 0, Math.PI * 2); ctx.fillStyle = '#ffffff'; ctx.fill();
+      ctx.fillStyle = euBlue;
+      ctx.font = '900 15px serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('i', 24, 51);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 13px system-ui, sans-serif';
+      ctx.fillText(title || 'INFORMATION', 88, 51, 104);
+      // Stylized green/tan map + blue river + red route path
+      ctx.fillStyle = '#d9ead3';
+      ctx.fillRect(10, 68, 140, 50);
+      ctx.strokeStyle = '#3b82f6'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(14, 108); ctx.quadraticCurveTo(70, 80, 146, 102); ctx.stroke();
+      ctx.strokeStyle = red; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(22, 82); ctx.quadraticCurveTo(85, 114, 138, 78); ctx.stroke();
+      ctx.strokeStyle = dark; ctx.lineWidth = 3;
+      ctx.strokeRect(6, 36, 148, 88);
+      return;
+    }
+
+    // Scenic Viewpoint Heritage Badge
+    if (atlasKey.startsWith('viewpoint:')) {
+      const title = atlasKey.slice(10).trim();
+      ctx.fillStyle = '#6b4423';
+      ctx.fillRect(0, 0, 160, 160);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(8, 38, 144, 84);
+      ctx.fillStyle = '#ffffff';
+      // Viewpoint fan rays
+      for (const a of [-0.75, -0.38, 0, 0.38, 0.75]) {
+        ctx.beginPath();
+        ctx.moveTo(80, 82);
+        ctx.lineTo(80 + Math.sin(a) * 34, 82 - Math.cos(a) * 30);
+        ctx.lineTo(80 + Math.sin(a + 0.14) * 34, 82 - Math.cos(a + 0.14) * 30);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.font = 'bold 15px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(title || 'VIEWPOINT', 80, 103, 132);
+      return;
+    }
+
+    // EU Route Shields (E-routes, Irish N/M/R/L, Continental A/B/D/N)
+    if (atlasKey.startsWith('route:')) {
+      const label = atlasKey.slice(6).trim();
+      const parts = label.split(/\s+/).filter(Boolean);
+      const ref = parts.at(-1) || label;
+      const low = label.toLowerCase();
+      let bg = euGreen, fg = '#ffffff', border = '#ffffff';
+      if (/\bmotorway\b/i.test(low) || /^m\d/i.test(ref) || /^(de:a|uk:m|es:a|nl:a)/i.test(low)) {
+        bg = '#004a99';
+      } else if (/^(fr:a|fr:n|be:n)/i.test(low)) {
+        bg = red;
+      } else if (/^(d|b)\d/i.test(ref) || /^(fr:d|de:b)/i.test(low)) {
+        bg = '#f4c430'; fg = dark; border = dark;
+      } else if (/^[rl]\d/i.test(ref) || /\bregional\b|\blocal\b/i.test(low)) {
+        bg = '#fafafa'; fg = dark; border = dark;
+      }
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, 160, 160);
+      ctx.strokeStyle = border;
+      ctx.lineWidth = 4;
+      ctx.strokeRect(8, 40, 144, 80);
+      const symbol = routeSymbols.get(atlasKey);
+      if (symbol?.complete && symbol.naturalWidth && symbol.naturalHeight) {
+        const fit = Math.min(134 / symbol.naturalWidth, 72 / symbol.naturalHeight);
+        const w = symbol.naturalWidth * fit, h = symbol.naturalHeight * fit;
+        ctx.drawImage(symbol, 80 - w / 2, 80 - h / 2, w, h);
+        return;
+      }
+      ctx.fillStyle = fg;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = `900 ${ref.length > 4 ? 38 : 48}px system-ui, sans-serif`;
+      ctx.fillText(ref, 80, 81, 130);
+      return;
+    }
+
+    // EU Priority Road Diamond (B1 / B2, FI:211 / FI:212)
+    if (atlasKey.startsWith('eu_prio:')) {
+      const kind = atlasKey.slice(8);
+      const diam = roadSignOutline('diamond');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, 160, 160);
+      drawSignPolygon(ctx, diam, 0.94, '#ffffff', dark, 3.5);
+      drawSignPolygon(ctx, diam, 0.62, '#f5c400', dark, 2);
+      if (kind === 'end_priority') {
+        ctx.save();
+        ctx.strokeStyle = dark;
+        ctx.lineWidth = 6.5;
+        for (const off of [-10, 0, 10]) {
+          ctx.beginPath();
+          ctx.moveTo(36 + off, 124 + off);
+          ctx.lineTo(124 + off, 36 + off);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+      return;
+    }
+
+    // EU Blue Mandatory Discs (D1..D7, FI:411..425)
+    if (atlasKey.startsWith('eu_mand:')) {
+      const kind = atlasKey.slice(8);
+      ctx.fillStyle = euBlue;
+      ctx.fillRect(0, 0, 160, 160);
+      ctx.beginPath();
+      ctx.arc(80, 80, 74, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(80, 80, 68, 0, Math.PI * 2);
+      ctx.fillStyle = euBlue;
+      ctx.fill();
+
+      if (kind === 'keep_right' || kind === 'keep_left') {
+        const s = kind === 'keep_left' ? -1 : 1;
+        drawStemArrow(ctx, 80 - s * 32, 48, 80 + s * 34, 114, 13, 24, 18, '#ffffff');
+      } else if (kind === 'pass_either') {
+        drawStemArrow(ctx, 80, 44, 48, 108, 10, 18, 13, '#ffffff');
+        drawStemArrow(ctx, 80, 44, 112, 108, 10, 18, 13, '#ffffff');
+      } else if (kind === 'dir:straight') {
+        drawStemArrow(ctx, 80, 126, 80, 34, 13, 24, 18, '#ffffff');
+      } else if (kind === 'dir:left' || kind === 'dir:right') {
+        const s = kind === 'dir:left' ? -1 : 1;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 13;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(80 - s * 14, 120);
+        ctx.lineTo(80 - s * 14, 72);
+        ctx.quadraticCurveTo(80 - s * 14, 58, 80, 58);
+        ctx.stroke();
+        drawStemArrow(ctx, 80 - s * 4, 58, 80 + s * 42, 58, 13, 22, 16, '#ffffff');
+      } else if (kind === 'dir:ahead_right' || kind === 'dir:ahead_left') {
+        const s = kind === 'dir:ahead_left' ? -1 : 1;
+        drawStemArrow(ctx, 80, 126, 80, 34, 11, 20, 15, '#ffffff');
+        drawStemArrow(ctx, 80, 84, 80 + s * 38, 84, 11, 18, 13, '#ffffff');
+      } else if (kind === 'dir:left_right') {
+        drawStemArrow(ctx, 80, 122, 80, 74, 11, 0, 0, '#ffffff');
+        drawStemArrow(ctx, 80, 74, 36, 74, 11, 18, 13, '#ffffff');
+        drawStemArrow(ctx, 80, 74, 124, 74, 11, 18, 13, '#ffffff');
+      } else if (kind === 'dir:ahead_left_right') {
+        drawStemArrow(ctx, 80, 126, 80, 34, 10, 18, 13, '#ffffff');
+        drawStemArrow(ctx, 80, 86, 36, 86, 10, 16, 12, '#ffffff');
+        drawStemArrow(ctx, 80, 86, 124, 86, 10, 16, 12, '#ffffff');
+      } else if (kind === 'roundabout') {
+        ctx.strokeStyle = '#ffffff';
+        ctx.fillStyle = '#ffffff';
+        ctx.lineWidth = 9;
+        for (let i = 0; i < 3; i++) {
+          const a0 = i * (Math.PI * 2 / 3) + 0.25;
+          const a1 = a0 + 1.35;
+          ctx.beginPath();
+          ctx.arc(80, 80, 36, a0, a1);
+          ctx.stroke();
+          const ex = 80 + Math.cos(a1) * 36, ey = 80 + Math.sin(a1) * 36;
+          const tx = -Math.sin(a1), ty = Math.cos(a1);
+          ctx.beginPath();
+          ctx.moveTo(ex + tx * 12, ey + ty * 12);
+          ctx.lineTo(ex - tx * 6 + Math.cos(a1) * 10, ey - ty * 6 + Math.sin(a1) * 10);
+          ctx.lineTo(ex - tx * 6 - Math.cos(a1) * 10, ey - ty * 6 - Math.sin(a1) * 10);
+          ctx.closePath();
+          ctx.fill();
+        }
+      } else if (kind === 'footpath') {
+        drawPedestrianGlyph(ctx, 80, 80, 1.45, '#ffffff');
+      } else if (kind === 'cycle') {
+        drawBicycleGlyph(ctx, 80, 80, 1.55, '#ffffff');
+      } else if (kind === 'shared_cycle_foot') {
+        drawPedestrianGlyph(ctx, 80, 56, 0.92, '#ffffff');
+        drawBicycleGlyph(ctx, 80, 108, 1.15, '#ffffff');
+      } else if (kind === 'split_cycle_ped' || kind === 'split_ped_cycle') {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(77, 14, 6, 132);
+        if (kind === 'split_cycle_ped') {
+          drawBicycleGlyph(ctx, 48, 80, 0.88, '#ffffff');
+          drawPedestrianGlyph(ctx, 110, 80, 1.05, '#ffffff');
+        } else {
+          drawPedestrianGlyph(ctx, 50, 80, 1.05, '#ffffff');
+          drawBicycleGlyph(ctx, 112, 80, 0.88, '#ffffff');
+        }
+      }
+      return;
+    }
+
+    // EU Prohibitory & Parking Restrictions (C1/C2/C11/C12/C33/C37/C38)
+    if (atlasKey.startsWith('eu_prohib:')) {
+      const kind = atlasKey.slice(10);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, 160, 160);
+      if (kind === 'no_stopping' || kind === 'no_parking') {
+        ctx.beginPath(); ctx.arc(80, 80, 74, 0, Math.PI * 2); ctx.fillStyle = red; ctx.fill();
+        ctx.beginPath(); ctx.arc(80, 80, 56, 0, Math.PI * 2); ctx.fillStyle = euBlue; ctx.fill();
+        ctx.strokeStyle = red;
+        ctx.lineWidth = 14;
+        ctx.beginPath();
+        ctx.moveTo(36, 36); ctx.lineTo(124, 124);
+        if (kind === 'no_stopping') { ctx.moveTo(124, 36); ctx.lineTo(36, 124); }
+        ctx.stroke();
+        return;
+      }
+      if (kind.startsWith('end_speed:')) {
+        const digits = kind.slice(10);
+        ctx.beginPath(); ctx.arc(80, 80, 74, 0, Math.PI * 2); ctx.fillStyle = '#ffffff'; ctx.fill();
+        ctx.strokeStyle = dark; ctx.lineWidth = 4; ctx.stroke();
+        if (digits) {
+          ctx.fillStyle = '#64748b';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.font = `900 ${digits.length > 2 ? 52 : 68}px system-ui, sans-serif`;
+          ctx.fillText(digits, 80, 82, 100);
+        }
+        ctx.strokeStyle = dark; ctx.lineWidth = 5;
+        for (const off of [-14, -7, 0, 7, 14]) {
+          ctx.beginPath(); ctx.moveTo(32 + off, 128 + off); ctx.lineTo(128 + off, 32 + off); ctx.stroke();
+        }
+        return;
+      }
+      ctx.beginPath(); ctx.arc(80, 80, 74, 0, Math.PI * 2); ctx.fillStyle = red; ctx.fill();
+      ctx.beginPath(); ctx.arc(80, 80, 58, 0, Math.PI * 2); ctx.fillStyle = '#ffffff'; ctx.fill();
+      if (kind === 'no_motor') drawCarGlyph(ctx, 80, 80, 1.32, dark);
+      else if (kind === 'no_cycle') {
+        drawBicycleGlyph(ctx, 80, 80, 1.25, dark);
+        ctx.strokeStyle = red; ctx.lineWidth = 9;
+        ctx.beginPath(); ctx.moveTo(38, 38); ctx.lineTo(122, 122); ctx.stroke();
+      } else if (kind === 'no_ped') {
+        drawPedestrianGlyph(ctx, 80, 80, 1.22, dark);
+        ctx.strokeStyle = red; ctx.lineWidth = 9;
+        ctx.beginPath(); ctx.moveTo(38, 38); ctx.lineTo(122, 122); ctx.stroke();
+      }
+      return;
+    }
+
+    // EU Regulatory Zone Boards (FI:363 / FI:364 / FI:373 / FI:374)
+    if (atlasKey.startsWith('eu_zone:')) {
+      const kind = atlasKey.slice(8);
+      const isEnd = kind.startsWith('end_');
+      const base = isEnd ? kind.slice(4) : kind;
+      ctx.fillStyle = '#fafafa';
+      ctx.fillRect(0, 0, 160, 160);
+      ctx.strokeStyle = dark;
+      ctx.lineWidth = 4;
+      ctx.strokeRect(24, 8, 112, 144);
+      if (base.startsWith('speed:')) {
+        const digits = base.slice(6) || '40';
+        ctx.beginPath(); ctx.arc(80, 62, 40, 0, Math.PI * 2); ctx.fillStyle = isEnd ? '#94a3b8' : red; ctx.fill();
+        ctx.beginPath(); ctx.arc(80, 62, 29, 0, Math.PI * 2); ctx.fillStyle = '#ffffff'; ctx.fill();
+        ctx.fillStyle = isEnd ? '#64748b' : dark;
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.font = '900 34px system-ui, sans-serif';
+        ctx.fillText(digits, 80, 64, 52);
+      } else {
+        ctx.beginPath(); ctx.arc(80, 62, 40, 0, Math.PI * 2); ctx.fillStyle = isEnd ? '#94a3b8' : red; ctx.fill();
+        ctx.beginPath(); ctx.arc(80, 62, 29, 0, Math.PI * 2); ctx.fillStyle = isEnd ? '#cbd5e1' : euBlue; ctx.fill();
+        ctx.strokeStyle = isEnd ? '#64748b' : red; ctx.lineWidth = 8;
+        ctx.beginPath(); ctx.moveTo(56, 38); ctx.lineTo(104, 86); ctx.stroke();
+      }
+      ctx.fillStyle = isEnd ? '#64748b' : dark;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.font = '900 22px system-ui, sans-serif';
+      ctx.fillText('ZONE', 80, 126, 94);
+      if (isEnd) {
+        ctx.strokeStyle = dark; ctx.lineWidth = 4.5;
+        for (const off of [-10, 0, 10]) {
+          ctx.beginPath(); ctx.moveTo(28 + off, 142); ctx.lineTo(124 + off, 18); ctx.stroke();
+        }
+      }
+      return;
+    }
+
+    // EU Info / Lane / Parking / One-way Signs (FI:521 / 533 / 541 / 543 / 551)
+    if (atlasKey.startsWith('eu_info:')) {
+      const kind = atlasKey.slice(8);
+      ctx.fillStyle = euBlue;
+      ctx.fillRect(0, 0, 160, 160);
+      if (kind === 'oneway_left' || kind === 'oneway_right') {
+        ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 4;
+        ctx.strokeRect(6, 44, 148, 72);
+        if (kind === 'oneway_left') drawStemArrow(ctx, 136, 80, 24, 80, 16, 28, 22, '#ffffff');
+        else drawStemArrow(ctx, 24, 80, 136, 80, 16, 28, 22, '#ffffff');
+        return;
+      }
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 5;
+      ctx.strokeRect(14, 14, 132, 132);
+      if (kind === 'parking') {
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.font = '900 94px system-ui, sans-serif';
+        ctx.fillText('P', 80, 84);
+      } else if (kind === 'oneway_up') {
+        drawStemArrow(ctx, 80, 130, 80, 30, 18, 32, 24, '#ffffff');
+      } else if (kind === 'tram' || kind === 'tram_lane' || kind === 'tram_taxi_lane') {
+        drawTramGlyph(ctx, 80, kind.endsWith('taxi_lane') ? 66 : 80, 1.38, '#ffffff');
+        if (kind.endsWith('taxi_lane')) {
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.font = '900 22px system-ui, sans-serif';
+          ctx.fillText('TAXI', 80, 126);
+        }
+      } else if (kind === 'bus_lane' || kind === 'bus_taxi_lane') {
+        ctx.fillStyle = '#ffffff';
+        drawRoundedRectPath(ctx, 44, 32, 72, 68, 11); ctx.fill();
+        ctx.fillStyle = euBlue;
+        ctx.fillRect(51, 41, 58, 26);
+        ctx.fillRect(53, 79, 11, 9); ctx.fillRect(96, 79, 11, 9);
+        if (kind === 'bus_taxi_lane') {
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.font = '900 22px system-ui, sans-serif';
+          ctx.fillText('TAXI', 80, 124);
+        }
+      }
+      return;
+    }
+
+    // EU Supplementary Plaques & Fire Lane Boards (FI:pelastustie, FI:871[...])
+    if (atlasKey.startsWith('eu_plaque:')) {
+      const rest = atlasKey.slice(10);
+      ctx.fillStyle = '#fafafa';
+      ctx.fillRect(0, 0, 160, 160);
+      if (rest === 'fire_lane') {
+        ctx.strokeStyle = red; ctx.lineWidth = 6;
+        ctx.strokeRect(7, 45, 146, 70);
+        ctx.fillStyle = dark;
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.font = '900 20px system-ui, sans-serif';
+        ctx.fillText('PELASTUSTIE', 80, 80, 130);
+        return;
+      }
+      const label = rest.startsWith('text:') ? rest.slice(5) : rest;
+      ctx.strokeStyle = dark; ctx.lineWidth = 4;
+      ctx.strokeRect(7, 45, 146, 70);
+      ctx.fillStyle = dark;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      const lines = label.split(/\s*[|·]\s*/).filter(Boolean).slice(0, 2);
+      const spacing = Math.min(24, 54 / Math.max(1, lines.length));
+      ctx.font = `800 ${Math.min(20, spacing)}px system-ui, sans-serif`;
+      lines.forEach((line, i) => ctx.fillText(line, 80, 80 + (i - (lines.length - 1) / 2) * spacing, 132));
+      return;
+    }
+
+    // EU Green Directional Guide Board (or generic white/blue sign fallback)
+    const split = atlasKey.indexOf(':');
+    const prefix = split >= 0 ? atlasKey.slice(0, split).toLowerCase() : 'guide';
+    const label = split >= 0 ? atlasKey.slice(split + 1).trim() : atlasKey;
+    const isDirectional = prefix === 'guide';
+    ctx.fillStyle = isDirectional ? '#0b6641' : '#fafafa';
+    ctx.fillRect(0, 0, 160, 160);
+    ctx.strokeStyle = isDirectional ? '#ffffff' : euBlue;
+    ctx.lineWidth = 4;
+    if (isDirectional) ctx.strokeRect(8, 40, 144, 80);
+    else ctx.strokeRect(14, 14, 132, 132);
+    const lines = label.split(/\s*[|·]\s*/).filter(Boolean).slice(0, 3);
+    ctx.fillStyle = isDirectional ? '#ffffff' : dark;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const spacing = Math.min(28, (isDirectional ? 68 : 104) / Math.max(1, lines.length));
+    ctx.font = `bold ${Math.min(24, spacing)}px system-ui, sans-serif`;
+    lines.forEach((line, i) => ctx.fillText(line, 80, 80 + (i - (lines.length - 1) / 2) * spacing, 128));
+  }
+
+  function getOrientPoints(orientRoute) {
+    if (!orientRoute) return null;
+    const raw = orientRoute.centerPts?.length >= 2
+      ? orientRoute.centerPts
+      : (orientRoute.pts?.length >= 2 ? orientRoute.pts : (Array.isArray(orientRoute) ? orientRoute : null));
+    if (!raw || raw.length < 2) return null;
+    const pts = [];
+    for (let i = 0; i < raw.length; i++) {
+      const node = raw[i];
+      const inner = node?.pathNode || node;
+      const p = inner?.p || inner?.pos || inner?.position || inner;
+      if (p && Number.isFinite(p.x) && Number.isFinite(p.z)) pts.push(p);
+    }
+    return pts.length >= 2 ? pts : null;
+  }
+
+  function nearestRouteSegment(routePts, x, z) {
+    if (!routePts || routePts.length < 2) return null;
+    let best = null;
+    for (let i = 0; i < routePts.length - 1; i++) {
+      const a = routePts[i], b = routePts[i + 1];
+      const dx = b.x - a.x, dz = b.z - a.z;
+      const len2 = dx * dx + dz * dz;
+      if (len2 < 1e-6) continue;
+      const t = clamp(((x - a.x) * dx + (z - a.z) * dz) / len2, 0, 1);
+      const cx = a.x + dx * t, cz = a.z + dz * t;
+      const d2 = (x - cx) * (x - cx) + (z - cz) * (z - cz);
+      if (!best || d2 < best.d2) {
+        const len = Math.sqrt(len2);
+        best = { cx, cz, tx: dx / len, tz: dz / len, d2 };
+      }
+    }
+    return best;
+  }
+
+  function buildArchesGeometry(route, climbs, maxClimbs, stops, tiles, orientRoute = null, anchorHintX = NaN, anchorHintZ = NaN, maxSignLayers = 256) {
     const usedClimbs = climbs.slice(0, maxClimbs);
-    if (!usedClimbs.length || !route || !route.pts || !route.pts.length) {
+    if (!stops.length && (!usedClimbs.length || !route?.pts?.length)) {
       return null;
     }
-    const anchorX = route.pts[0].x;
-    const anchorZ = route.pts[0].z;
+    const orientPts = stops.length ? getOrientPoints(orientRoute || route) : null;
+    const fallbackAnchor = route?.pts?.[0] ?? stops[0];
+    const anchorX = Number.isFinite(anchorHintX) ? Math.round(anchorHintX) : fallbackAnchor.x;
+    const anchorZ = Number.isFinite(anchorHintZ) ? Math.round(anchorHintZ) : fallbackAnchor.z;
     const verts = [];
     const indices = [];
+    const roadIndices = [];
     const shadowParts = [];
 
     const pushV = (x, y, z, nx, ny, nz, u, v, r, g, b, mode) => {
@@ -4114,12 +5615,13 @@ fn fs(in: VsOut) -> @location(0) vec4f {
       return idx;
     };
 
-    const pushQuad = (p0, p1, p2, p3, nx, ny, nz, uv0, uv1, uv2, uv3, col, mode) => {
+    // Outward-CCW quad (i0 -> i3 -> i2 -> i1) matching frontFace: 'ccw', cullMode: 'back'
+    const pushQuad = (p0, p1, p2, p3, nx, ny, nz, uv0, uv1, uv2, uv3, col, mode, targetIndices = indices) => {
       const i0 = pushV(p0[0], p0[1], p0[2], nx, ny, nz, uv0[0], uv0[1], col[0], col[1], col[2], mode);
       const i1 = pushV(p1[0], p1[1], p1[2], nx, ny, nz, uv1[0], uv1[1], col[0], col[1], col[2], mode);
       const i2 = pushV(p2[0], p2[1], p2[2], nx, ny, nz, uv2[0], uv2[1], col[0], col[1], col[2], mode);
       const i3 = pushV(p3[0], p3[1], p3[2], nx, ny, nz, uv3[0], uv3[1], col[0], col[1], col[2], mode);
-      indices.push(i0, i1, i2, i0, i2, i3);
+      targetIndices.push(i0, i3, i2, i0, i2, i1);
     };
 
     // Outward-CCW shadow quad pushed in full world space into per-arch shadow mesh
@@ -4134,8 +5636,40 @@ fn fs(in: VsOut) -> @location(0) vec4f {
       si.push(base, base + 3, base + 2, base, base + 2, base + 1);
     };
 
+    // Outward-CCW shadow polygon fan (pts wound CW in sign (r, h) plane, normal -pose.fx, 0, -pose.fz)
+    const pushShadowPoly = (sv, si, pts, nx, ny, nz) => {
+      if (pts.length < 3) return;
+      const base = sv.length / 6;
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        sv.push(p[0] + anchorX, p[1], p[2] + anchorZ, nx, ny, nz);
+      }
+      for (let i = 1; i < pts.length - 1; i++) {
+        si.push(base, base + i + 1, base + i);
+      }
+    };
+
+    // Lean 8-vertex shadow box (outward-CCW faces) for roadside props
+    const pushShadowHex = (sv, si, corners, cnx, cny, cnz) => {
+      const base = sv.length / 6;
+      for (let i = 0; i < 8; i++) {
+        const p = corners[i];
+        sv.push(p[0] + anchorX, p[1], p[2] + anchorZ, cnx, cny, cnz);
+      }
+      // corners: 0:(r0,y1,f0) 1:(r1,y1,f0) 2:(r1,y0,f0) 3:(r0,y0,f0)
+      //          4:(r0,y1,f1) 5:(r1,y1,f1) 6:(r1,y0,f1) 7:(r0,y0,f1)
+      si.push(
+        base + 0, base + 3, base + 2, base + 0, base + 2, base + 1, // -F
+        base + 5, base + 6, base + 7, base + 5, base + 7, base + 4, // +F
+        base + 4, base + 7, base + 3, base + 4, base + 3, base + 0, // -R
+        base + 1, base + 2, base + 6, base + 1, base + 6, base + 5, // +R
+        base + 4, base + 0, base + 1, base + 4, base + 1, base + 5, // +Y
+        base + 3, base + 7, base + 6, base + 3, base + 6, base + 2  // -Y
+      );
+    };
+
     // Axis-aligned box in gantry local space (r = road-right, y = vertical up, f = road-forward)
-    const pushLocalBox = (pose, r0, r1, y0, y1, f0, f1, col, sv, si) => {
+    const pushLocalBox = (pose, r0, r1, y0, y1, f0, f1, col, sv = null, si = null, leanShadow = false) => {
       const bx = pose.x - anchorX;
       const by = pose.y;
       const bz = pose.z - anchorZ;
@@ -4156,11 +5690,17 @@ fn fs(in: VsOut) -> @location(0) vec4f {
       for (let i = 0; i < faces.length; i++) {
         const f = faces[i];
         pushQuad(f[0], f[1], f[2], f[3], f[4], f[5], f[6], u0, u0, u0, u0, col, 0);
-        if (sv && si) pushShadowQuad(sv, si, f[0], f[1], f[2], f[3], f[4], f[5], f[6]);
+        if (sv && si && !leanShadow) pushShadowQuad(sv, si, f[0], f[1], f[2], f[3], f[4], f[5], f[6]);
+      }
+      if (sv && si && leanShadow) {
+        pushShadowHex(sv, si, [
+          toW(r0, y1, f0), toW(r1, y1, f0), toW(r1, y0, f0), toW(r0, y0, f0),
+          toW(r0, y1, f1), toW(r1, y1, f1), toW(r1, y0, f1), toW(r0, y0, f1),
+        ], 0, 1, 0);
       }
     };
 
-    const addGantryAt = (pose, accentCol, uMin, uMax, vMin, vMax, isSummit) => {
+    const addGantryAt = (pose, accentCol, bannerLayer, isSummit) => {
       const darkSteel = [0.13, 0.16, 0.21];
       const lightSteel = [0.24, 0.28, 0.35];
       const whitePaint = [0.95, 0.96, 0.98];
@@ -4186,9 +5726,9 @@ fn fs(in: VsOut) -> @location(0) vec4f {
       pushLocalBox(pose, -hs - pw - 0.05, -hs + pw + 0.05, topH + 0.22, topH + 0.44, -pd - 0.05, pd + 0.05, accentCol, sv, si);
       pushLocalBox(pose,  hs - pw - 0.05,  hs + pw + 0.05, topH + 0.22, topH + 0.44, -pd - 0.05, pd + 0.05, accentCol, sv, si);
 
-      // Category-colored vertical accent stripes on both pillars (flush on pillars; omit from shadow proxy)
-      pushLocalBox(pose, -hs - pw - 0.015, -hs + pw + 0.015, 1.0, 3.6, -pd - 0.015, -pd + 0.04, accentCol, null, null);
-      pushLocalBox(pose,  hs - pw - 0.015,  hs + pw + 0.015, 1.0, 3.6, -pd - 0.015, -pd + 0.04, accentCol, null, null);
+      // Category-colored vertical accent stripes on both pillars (3.2cm proud of front face; omit from shadow proxy)
+      pushLocalBox(pose, -hs - pw - 0.025, -hs + pw + 0.025, 1.0, 3.6, -pd - 0.032, -pd + 0.02, accentCol, null, null);
+      pushLocalBox(pose,  hs - pw - 0.025,  hs + pw + 0.025, 1.0, 3.6, -pd - 0.032, -pd + 0.02, accentCol, null, null);
 
       // Top & bottom horizontal overhead truss beams
       pushLocalBox(pose, -hs, hs, topH, topH + 0.16, -0.18, 0.18, lightSteel, sv, si);
@@ -4198,9 +5738,9 @@ fn fs(in: VsOut) -> @location(0) vec4f {
       pushLocalBox(pose, -hs + pw, -hs + pw + 0.55, clearH - 0.65, clearH - 0.14, -0.12, 0.12, darkSteel, sv, si);
       pushLocalBox(pose,  hs - pw - 0.55,  hs - pw, clearH - 0.65, clearH - 0.14, -0.12, 0.12, darkSteel, sv, si);
 
-      // Overhead 3D sign box casing (slightly inset from pillars so sign fits cleanly between them)
+      // Overhead 3D sign box casing (recessed 5.5cm behind banner faces to eliminate distant Z-fighting)
       const boardHalfW = hs - pw - 0.06;
-      const bd = 0.14;
+      const bd = 0.10;
       pushLocalBox(pose, -boardHalfW, boardHalfW, clearH, topH, -bd, bd, darkSteel, sv, si);
 
       shadowParts.push({
@@ -4220,8 +5760,13 @@ fn fs(in: VsOut) -> @location(0) vec4f {
         by + y,
         bz + pose.rz * r + pose.fz * f,
       ];
-      const padF = bd + 0.012;
+      const padF = 0.155;
       const white = [1, 1, 1];
+      const texMode = 1.0 + bannerLayer;
+      const uMin = 0.5 / 1024;
+      const uMax = 1 - uMin;
+      const vMin = 0.5 / 160;
+      const vMax = 1 - vMin;
       // Front face (-F, facing approaching riders): -R is left (uMin), +R is right (uMax), top is vMin, bottom is vMax
       pushQuad(
         toW(-boardHalfW, topH,   -padF),
@@ -4230,7 +5775,7 @@ fn fs(in: VsOut) -> @location(0) vec4f {
         toW(-boardHalfW, clearH, -padF),
         -pose.fx, 0, -pose.fz,
         [uMin, vMin], [uMax, vMin], [uMax, vMax], [uMin, vMax],
-        white, 1.0
+        white, texMode
       );
       // Back face (+F, readable when looking back): +R is left (uMin), -R is right (uMax)
       pushQuad(
@@ -4240,10 +5785,10 @@ fn fs(in: VsOut) -> @location(0) vec4f {
         toW( boardHalfW, clearH, padF),
         pose.fx, 0, pose.fz,
         [uMin, vMin], [uMax, vMin], [uMax, vMax], [uMin, vMax],
-        white, 1.0
+        white, texMode
       );
 
-      // Flush painted road line directly underneath the gantry (conforms to climb slope; intentionally non-shadow-casting)
+      // Flush painted road line directly underneath the gantry (drawn with road depthBias & depthWrite=false)
       const rw = pose.roadHalfW;
       const yLift = 0.045;
       const roadPt = (r, fFrac) => {
@@ -4268,45 +5813,650 @@ fn fs(in: VsOut) -> @location(0) vec4f {
             const cPaint = ((row + colIdx) & 1) === 0 ? whitePaint : blackPaint;
             pushQuad(
               roadPt(rA, fB), roadPt(rB, fB), roadPt(rB, fA), roadPt(rA, fA),
-              0, 1, 0, u0, u0, u0, u0, cPaint, 0
+              0, 1, 0, u0, u0, u0, u0, cPaint, 0, roadIndices
             );
           }
         }
       } else {
         // Crisp start line: white outer rails + category-colored center band
-        pushQuad(roadPt(-rw, 0.25), roadPt(rw, 0.25), roadPt(rw, 0.05), roadPt(-rw, 0.05), 0, 1, 0, u0, u0, u0, u0, whitePaint, 0);
-        pushQuad(roadPt(-rw, 0.75), roadPt(rw, 0.75), roadPt(rw, 0.25), roadPt(-rw, 0.25), 0, 1, 0, u0, u0, u0, u0, accentCol, 0);
-        pushQuad(roadPt(-rw, 0.95), roadPt(rw, 0.95), roadPt(rw, 0.75), roadPt(-rw, 0.75), 0, 1, 0, u0, u0, u0, u0, whitePaint, 0);
+        pushQuad(roadPt(-rw, 0.25), roadPt(rw, 0.25), roadPt(rw, 0.05), roadPt(-rw, 0.05), 0, 1, 0, u0, u0, u0, u0, whitePaint, 0, roadIndices);
+        pushQuad(roadPt(-rw, 0.75), roadPt(rw, 0.75), roadPt(rw, 0.25), roadPt(-rw, 0.25), 0, 1, 0, u0, u0, u0, u0, accentCol, 0, roadIndices);
+        pushQuad(roadPt(-rw, 0.95), roadPt(rw, 0.95), roadPt(rw, 0.75), roadPt(-rw, 0.75), 0, 1, 0, u0, u0, u0, u0, whitePaint, 0, roadIndices);
       }
     };
 
-    const rows = usedClimbs.length;
-    const invRows = 1 / rows;
-    // Small inset inside each atlas cell so linear/mip filtering never bleeds across neighbor signs
-    const uPad = 1.5 / 2048;
-    const vPad = 1.5 / (rows * 160);
+    const appearances = new Map();
+    for (const { appearance = 'stop' } of stops) {
+      const ak = roadObjectAtlasKey(appearance);
+      if (ak && !appearances.has(ak)) appearances.set(ak, appearances.size);
+    }
 
-    for (let i = 0; i < rows; i++) {
+    for (let i = 0; i < usedClimbs.length; i++) {
       const climb = usedClimbs[i];
-      const vMin = i * invRows + vPad;
-      const vMax = (i + 1) * invRows - vPad;
       const catRgb = hexToRgb01((climb.cat && climb.cat.bg) || '#f97316');
 
       const startPose = sampleRoadPose(route, climb.startDist);
-      addGantryAt(startPose, catRgb, 0.0 + uPad, 0.5 - uPad, vMin, vMax, false);
+      addGantryAt(startPose, catRgb, i * 2, false);
 
       const summitPose = sampleRoadPose(route, climb.endDist);
-      addGantryAt(summitPose, [0.94, 0.27, 0.27], 0.5 + uPad, 1.0 - uPad, vMin, vMax, true);
+      addGantryAt(summitPose, [0.94, 0.27, 0.27], i * 2 + 1, true);
     }
+
+    const groundAt = (wx, wz) => {
+      if (typeof tiles?.tileAt === 'function' && typeof tiles.heightAt === 'function' && tiles.tileAt(wx, wz)) {
+        const h = tiles.heightAt(wx, wz);
+        if (Number.isFinite(h)) return h;
+      }
+      return undefined;
+    };
+
+    const pushLocalCylinder = (pose, cr, cf, y0, y1, rBot, rTop, segs, col, shadowSv = null, shadowSi = null) => {
+      const bx = pose.x - anchorX, by = pose.y, bz = pose.z - anchorZ;
+      const toW = (r, y, f) => [bx + pose.rx * r + pose.fx * f, by + y, bz + pose.rz * r + pose.fz * f];
+      const dy = Math.max(1e-4, y1 - y0);
+      const slopeN = (rBot - rTop) / dy;
+      const step = (2 * Math.PI) / segs;
+      for (let i = 0; i < segs; i++) {
+        const a0 = i * step, a1 = (i + 1) * step, am = (a0 + a1) * 0.5;
+        const c0 = Math.cos(a0), s0 = Math.sin(a0), c1 = Math.cos(a1), s1 = Math.sin(a1);
+        const cm = Math.cos(am), sm = Math.sin(am);
+        const nLen = Math.hypot(cm, slopeN, sm) || 1;
+        const nx = (pose.rx * cm + pose.fx * sm) / nLen;
+        const ny = slopeN / nLen;
+        const nz = (pose.rz * cm + pose.fz * sm) / nLen;
+        const p0 = toW(cr + c0 * rTop, y1, cf + s0 * rTop);
+        const p1 = toW(cr + c1 * rTop, y1, cf + s1 * rTop);
+        const p2 = toW(cr + c1 * rBot, y0, cf + s1 * rBot);
+        const p3 = toW(cr + c0 * rBot, y0, cf + s0 * rBot);
+        pushQuad(p0, p1, p2, p3, nx, ny, nz, [0, 0], [0, 0], [0, 0], [0, 0], col, 0);
+      }
+      if (rTop > 0.002) {
+        const cIdx = pushV(...toW(cr, y1, cf), 0, 1, 0, 0, 0, ...col, 0);
+        for (let i = 0; i < segs; i++) {
+          const a = i * step;
+          pushV(...toW(cr + Math.cos(a) * rTop, y1, cf + Math.sin(a) * rTop), 0, 1, 0, 0, 0, ...col, 0);
+          indices.push(cIdx, cIdx + 1 + i, cIdx + 1 + ((i + 1) % segs));
+        }
+      }
+      if (rBot > 0.002) {
+        const bIdx = pushV(...toW(cr, y0, cf), 0, -1, 0, 0, 0, ...col, 0);
+        for (let i = 0; i < segs; i++) {
+          const a = i * step;
+          pushV(...toW(cr + Math.cos(a) * rBot, y0, cf + Math.sin(a) * rBot), 0, -1, 0, 0, 0, ...col, 0);
+          indices.push(bIdx, bIdx + 1 + ((i + 1) % segs), bIdx + 1 + i);
+        }
+      }
+      const emitStandalone = shadowSv === true;
+      const sv = Array.isArray(shadowSv) ? shadowSv : (emitStandalone ? [] : null);
+      const si = Array.isArray(shadowSi) ? shadowSi : (emitStandalone ? [] : null);
+      if (sv && si) {
+        const rm = Math.max(rBot, rTop);
+        pushShadowHex(sv, si, [
+          toW(cr - rm, y1, cf - rm), toW(cr + rm, y1, cf - rm), toW(cr + rm, y0, cf - rm), toW(cr - rm, y0, cf - rm),
+          toW(cr - rm, y1, cf + rm), toW(cr + rm, y1, cf + rm), toW(cr + rm, y0, cf + rm), toW(cr - rm, y0, cf + rm),
+        ], 0, 1, 0);
+        if (emitStandalone) {
+          shadowParts.push({ cx: pose.x, cy: pose.y + (y0 + y1) * 0.5, cz: pose.z, verts: new Float32Array(sv), indices: new Uint32Array(si) });
+        }
+      }
+    };
+
+    const pushLocalSlopeBox = (pose, r0, r1, y00, y10, y01, y11, f0, f1, col, sv = null, si = null) => {
+      const bx = pose.x - anchorX, by = pose.y, bz = pose.z - anchorZ;
+      const toW = (r, y, f) => [bx + pose.rx * r + pose.fx * f, by + y, bz + pose.rz * r + pose.fz * f];
+      const u0 = [0, 0];
+      const df = Math.max(1e-4, f1 - f0);
+      const topSlope = (y10 - y11) / df;
+      const tLen = Math.hypot(topSlope, 1);
+      const topNx = (pose.fx * topSlope) / tLen, topNy = 1 / tLen, topNz = (pose.fz * topSlope) / tLen;
+      pushQuad(toW(r0, y10, f0), toW(r1, y10, f0), toW(r1, y00, f0), toW(r0, y00, f0), -pose.fx, 0, -pose.fz, u0, u0, u0, u0, col, 0);
+      pushQuad(toW(r1, y11, f1), toW(r0, y11, f1), toW(r0, y01, f1), toW(r1, y01, f1), pose.fx, 0, pose.fz, u0, u0, u0, u0, col, 0);
+      pushQuad(toW(r0, y11, f1), toW(r0, y10, f0), toW(r0, y00, f0), toW(r0, y01, f1), -pose.rx, 0, -pose.rz, u0, u0, u0, u0, col, 0);
+      pushQuad(toW(r1, y10, f0), toW(r1, y11, f1), toW(r1, y01, f1), toW(r1, y00, f0), pose.rx, 0, pose.rz, u0, u0, u0, u0, col, 0);
+      pushQuad(toW(r0, y11, f1), toW(r1, y11, f1), toW(r1, y10, f0), toW(r0, y10, f0), topNx, topNy, topNz, u0, u0, u0, u0, col, 0);
+      pushQuad(toW(r0, y00, f0), toW(r1, y00, f0), toW(r1, y01, f1), toW(r0, y01, f1), 0, -1, 0, u0, u0, u0, u0, col, 0);
+      if (sv && si) {
+        pushShadowHex(sv, si, [
+          toW(r0, y10, f0), toW(r1, y10, f0), toW(r1, y00, f0), toW(r0, y00, f0),
+          toW(r0, y11, f1), toW(r1, y11, f1), toW(r1, y01, f1), toW(r0, y01, f1),
+        ], topNx, topNy, topNz);
+      }
+    };
+
+    const pushLocalBeam = (pose, r0, y0, f0, r1, y1, f1, halfT, col, sv = null, si = null) => {
+      const bx = pose.x - anchorX, by = pose.y, bz = pose.z - anchorZ;
+      const toW = (r, y, f) => [bx + pose.rx * r + pose.fx * f, by + y, bz + pose.rz * r + pose.fz * f];
+      const dr = r1 - r0, dy = y1 - y0, df = f1 - f0;
+      const len = Math.hypot(dr, dy, df);
+      if (len < 1e-4) return;
+      const vr = dr / len, vy = dy / len, vf = df / len;
+      let ar = 0, ay = 1, af = 0;
+      if (Math.abs(vy) > 0.9) { ar = 0; ay = 0; af = 1; }
+      let br = vy * af - vf * ay, by1 = vf * ar - vr * af, bf = vr * ay - vy * ar;
+      const bl = Math.hypot(br, by1, bf) || 1;
+      br /= bl; by1 /= bl; bf /= bl;
+      const cr = vy * bf - vf * by1, cy = vf * br - vr * bf, cf = vr * by1 - vy * br;
+      const offs = [
+        [-br - cr, -by1 - cy, -bf - cf],
+        [ br - cr,  by1 - cy,  bf - cf],
+        [ br + cr,  by1 + cy,  bf + cf],
+        [-br + cr, -by1 + cy, -bf + cf],
+      ];
+      const u0 = [0, 0];
+      for (let i = 0; i < 4; i++) {
+        const a = offs[i], b = offs[(i + 1) % 4];
+        const nr = (a[0] + b[0]) * 0.5, ny = (a[1] + b[1]) * 0.5, nf = (a[2] + b[2]) * 0.5;
+        const nl = Math.hypot(nr, ny, nf) || 1;
+        const wx = (pose.rx * nr + pose.fx * nf) / nl, wy = ny / nl, wz = (pose.rz * nr + pose.fz * nf) / nl;
+        // Swap (p1, p3) so outward-CCW pushQuad produces outward triangles matching (wx, wy, wz)
+        const p0 = toW(r0 + a[0] * halfT, y0 + a[1] * halfT, f0 + a[2] * halfT);
+        const p1 = toW(r0 + b[0] * halfT, y0 + b[1] * halfT, f0 + b[2] * halfT);
+        const p2 = toW(r1 + b[0] * halfT, y1 + b[1] * halfT, f1 + b[2] * halfT);
+        const p3 = toW(r1 + a[0] * halfT, y1 + a[1] * halfT, f1 + a[2] * halfT);
+        pushQuad(p0, p1, p2, p3, wx, wy, wz, u0, u0, u0, u0, col, 0);
+        if (sv && si) pushShadowQuad(sv, si, p0, p1, p2, p3, wx, wy, wz);
+      }
+      pushQuad(
+        toW(r0 + offs[0][0] * halfT, y0 + offs[0][1] * halfT, f0 + offs[0][2] * halfT),
+        toW(r0 + offs[3][0] * halfT, y0 + offs[3][1] * halfT, f0 + offs[3][2] * halfT),
+        toW(r0 + offs[2][0] * halfT, y0 + offs[2][1] * halfT, f0 + offs[2][2] * halfT),
+        toW(r0 + offs[1][0] * halfT, y0 + offs[1][1] * halfT, f0 + offs[1][2] * halfT),
+        -pose.rx * vr - pose.fx * vf, -vy, -pose.rz * vr - pose.fz * vf, u0, u0, u0, u0, col, 0
+      );
+      pushQuad(
+        toW(r1 + offs[3][0] * halfT, y1 + offs[3][1] * halfT, f1 + offs[3][2] * halfT),
+        toW(r1 + offs[0][0] * halfT, y1 + offs[0][1] * halfT, f1 + offs[0][2] * halfT),
+        toW(r1 + offs[1][0] * halfT, y1 + offs[1][1] * halfT, f1 + offs[1][2] * halfT),
+        toW(r1 + offs[2][0] * halfT, y1 + offs[2][1] * halfT, f1 + offs[2][2] * halfT),
+        pose.rx * vr + pose.fx * vf, vy, pose.rz * vr + pose.fz * vf, u0, u0, u0, u0, col, 0
+      );
+    };
+
+    const pushSignPlate3d = (pose, cr, cy, fFront, scaleW, scaleH, outline, atlasKey, postClamp = true, sv = null, si = null) => {
+      const cell = appearances.get(atlasKey);
+      if (cell === undefined) return;
+      const layer = Math.min(cell, Math.max(0, maxSignLayers - 1));
+      const bx = pose.x - anchorX, by = pose.y, bz = pose.z - anchorZ;
+      const toW = (r, y, f) => [bx + pose.rx * r + pose.fx * f, by + y, bz + pose.rz * r + pose.fz * f];
+      const fBack = fFront + 0.036;
+      const backCol = [0.64, 0.67, 0.70];
+      const rimCol = [0.34, 0.37, 0.41];
+      const white = [0.98, 0.98, 0.98];
+      const texMode = -(1.0 + layer);
+      const n = outline.length;
+
+      // Textured front face (-F, outward CCW) + aluminum back face (+F, outward CCW)
+      for (const [fPos, side, col, mode] of [[fFront, 1, white, texMode], [fBack, -1, backCol, 0]]) {
+        const vertex = (r, h) => {
+          const u = clamp((80 + r * 200) / 160, 0.5 / 256, 1 - 0.5 / 256);
+          const v = clamp((80 - h * 200) / 160, 0.5 / 256, 1 - 0.5 / 256);
+          return pushV(
+            ...toW(cr + r * scaleW, cy + h * scaleH, fPos),
+            -pose.fx * side, 0, -pose.fz * side,
+            u, v,
+            ...col, mode
+          );
+        };
+        const center = vertex(0, 0);
+        for (let i = 0; i < n; i++) {
+          vertex(...outline[i]);
+          if (side > 0) {
+            indices.push(center, center + 1 + ((i + 1) % n), center + 1 + i);
+          } else {
+            indices.push(center, center + 1 + i, center + 1 + ((i + 1) % n));
+          }
+        }
+      }
+
+      // 3D extruded bevel rim connecting front & back (all outlines wind CW in (r, h), outward normal is (-dh, dr))
+      for (let i = 0; i < n; i++) {
+        const a = outline[i], b = outline[(i + 1) % n];
+        const dr = (b[0] - a[0]) * scaleW, dh = (b[1] - a[1]) * scaleH;
+        const el = Math.hypot(dr, dh) || 1;
+        const nr = -dh / el, ny = dr / el;
+        const wx = pose.rx * nr, wz = pose.rz * nr;
+        pushQuad(
+          toW(cr + a[0] * scaleW, cy + a[1] * scaleH, fBack),
+          toW(cr + b[0] * scaleW, cy + b[1] * scaleH, fBack),
+          toW(cr + b[0] * scaleW, cy + b[1] * scaleH, fFront),
+          toW(cr + a[0] * scaleW, cy + a[1] * scaleH, fFront),
+          wx, ny, wz, [0, 0], [0, 0], [0, 0], [0, 0], rimCol, 0
+        );
+      }
+
+      if (sv && si) {
+        const fMid = (fFront + fBack) * 0.5;
+        const maxPoly = 10;
+        const m = n > maxPoly ? maxPoly : n;
+        const pts = [];
+        for (let k = 0; k < m; k++) {
+          const p = outline[n > maxPoly ? Math.floor((k * n) / maxPoly) : k];
+          pts.push(toW(cr + p[0] * scaleW, cy + p[1] * scaleH, fMid));
+        }
+        pushShadowPoly(sv, si, pts, -pose.fx, 0, -pose.fz);
+      }
+
+      if (postClamp) {
+        pushLocalBox(pose, cr - 0.048, cr + 0.048, cy - 0.06, cy + 0.06, fBack + 0.001, 0.038, [0.22, 0.25, 0.28]);
+      }
+    };
+
+    const steel = [0.58, 0.61, 0.65];
+    const darkSteel = [0.22, 0.24, 0.28];
+    const concrete = [0.64, 0.64, 0.62];
+    const euRed = [0.78, 0.10, 0.12];
+    const euWhite = [0.95, 0.96, 0.97];
+    const euYellow = [0.92, 0.72, 0.12];
+    const euOrange = [0.91, 0.36, 0.08];
+    const euBlue = [0.08, 0.30, 0.60];
+
+    for (const { x, y, z, bearing: rawBearing, hasDirection = false, appearance = 'stop' } of stops) {
+      const rawApp = String(appearance || 'stop').trim();
+      const spec = classifyRoadObject(rawApp);
+      let bearing = Number.isFinite(rawBearing) ? rawBearing : 0;
+      const hasExplicitBearing = hasDirection === true || (Number.isFinite(rawBearing) && rawBearing !== 0);
+      const isPreOriented = rawApp === 'stop' || rawApp === 'yield' || rawApp === 'signal' || /^speed:/.test(rawApp);
+      if (!hasExplicitBearing && orientPts && (rawBearing == null || !isPreOriented)) {
+        const seg = nearestRouteSegment(orientPts, x, z);
+        if (seg && seg.d2 <= 85 * 85) {
+          if (spec.kind === 'street_lamp') {
+            const dx = seg.cx - x, dz = seg.cz - z;
+            if (dx * dx + dz * dz > 0.04) bearing = Math.atan2(dx, -dz) * 180 / Math.PI;
+          } else if (spec.kind === 'sign' || spec.kind === 'signal' || spec.kind === 'bus_stop' ||
+                     spec.kind === 'rail_crossing' || spec.kind === 'speed_camera' ||
+                     spec.kind === 'information' || spec.kind === 'viewpoint') {
+            bearing = Math.atan2(-seg.tx, seg.tz) * 180 / Math.PI;
+          }
+        }
+      }
+      const angle = bearing * Math.PI / 180;
+      const nx = Math.sin(angle), nz = -Math.cos(angle);
+      const pose = { x, y, z, fx: -nx, fz: -nz, rx: nz, rz: -nx };
+      const sv = [];
+      const si = [];
+      let shadowCy = pose.y + 1.5;
+
+      if (spec.kind === 'bench') {
+        const metal = [0.20, 0.23, 0.24];
+        const wood = [0.47, 0.28, 0.15];
+        const ends = [-0.62, 0.62];
+        const legs = [
+          { front: -0.20, back: -0.13, top: 0.46 },
+          { front: 0.16, back: 0.23, top: 0.86 },
+        ];
+        const ground = ends.flatMap(end => legs.map(({ front, back }) => {
+          const depth = (front + back) / 2;
+          return groundAt(x + pose.rx * end + pose.fx * depth, z + pose.rz * end + pose.fz * depth);
+        }));
+        const grounded = ground.every(Number.isFinite);
+        if (grounded) pose.y = Math.max(...ground);
+        shadowCy = pose.y + 0.5;
+        let foot = 0;
+        for (const end of ends) {
+          for (const { front, back, top } of legs) {
+            const bottom = grounded ? ground[foot] - pose.y - 0.03 : -0.10;
+            pushLocalBox(pose, end - 0.035, end + 0.035, bottom, top, front, back, metal, sv, si, true);
+            foot++;
+          }
+          pushLocalBox(pose, end - 0.045, end + 0.045, 0.39, 0.44, -0.20, 0.23, metal);
+        }
+        for (const front of [-0.24, -0.12, 0, 0.12]) {
+          pushLocalBox(pose, -0.85, 0.85, 0.44, 0.48, front, front + 0.105, wood);
+        }
+        pushShadowHex(sv, si, [
+          [pose.x - anchorX + pose.rx * -0.85 + pose.fx * -0.24, pose.y + 0.48, pose.z - anchorZ + pose.rz * -0.85 + pose.fz * -0.24],
+          [pose.x - anchorX + pose.rx *  0.85 + pose.fx * -0.24, pose.y + 0.48, pose.z - anchorZ + pose.rz *  0.85 + pose.fz * -0.24],
+          [pose.x - anchorX + pose.rx *  0.85 + pose.fx * -0.24, pose.y + 0.44, pose.z - anchorZ + pose.rz *  0.85 + pose.fz * -0.24],
+          [pose.x - anchorX + pose.rx * -0.85 + pose.fx * -0.24, pose.y + 0.44, pose.z - anchorZ + pose.rz * -0.85 + pose.fz * -0.24],
+          [pose.x - anchorX + pose.rx * -0.85 + pose.fx *  0.225, pose.y + 0.48, pose.z - anchorZ + pose.rz * -0.85 + pose.fz *  0.225],
+          [pose.x - anchorX + pose.rx *  0.85 + pose.fx *  0.225, pose.y + 0.48, pose.z - anchorZ + pose.rz *  0.85 + pose.fz *  0.225],
+          [pose.x - anchorX + pose.rx *  0.85 + pose.fx *  0.225, pose.y + 0.44, pose.z - anchorZ + pose.rz *  0.85 + pose.fz *  0.225],
+          [pose.x - anchorX + pose.rx * -0.85 + pose.fx *  0.225, pose.y + 0.44, pose.z - anchorZ + pose.rz * -0.85 + pose.fz *  0.225],
+        ], 0, 1, 0);
+        for (const bottom of [0.61, 0.75]) {
+          pushLocalBox(pose, -0.85, 0.85, bottom, bottom + 0.12, 0.125, 0.16, wood, sv, si, true);
+        }
+      } else if (spec.kind === 'signal') {
+        const h = 3.6;
+        shadowCy = pose.y + h * 0.55;
+        pushLocalCylinder(pose, 0, 0, -0.35, 0.18, 0.11, 0.09, 8, darkSteel);
+        pushLocalCylinder(pose, 0, 0, -0.30, h + 0.35, 0.05, 0.045, 10, darkSteel, sv, si);
+        pushLocalCylinder(pose, 0, 0, h + 0.34, h + 0.39, 0.06, 0.04, 8, darkSteel);
+        // Contrast backing & dark signal housing (clean non-overlapping f ranges)
+        pushLocalBox(pose, -0.22, 0.22, h - 0.56, h + 0.56, -0.035, -0.005, euWhite, sv, si, true);
+        pushLocalBox(pose, -0.18, 0.18, h - 0.52, h + 0.52, -0.17, -0.035, [0.13, 0.14, 0.16], sv, si, true);
+        // 3 lenses 2.5cm proud of housing + 3D angled visor hoods
+        for (const [ly, lCol] of [[h + 0.31, [0.92, 0.18, 0.16]], [h, [0.95, 0.62, 0.10]], [h - 0.31, [0.16, 0.82, 0.36]]]) {
+          // Front circular lens disc facing -f
+          const bx = pose.x - anchorX, by = pose.y, bz = pose.z - anchorZ;
+          const toW = (r, yr, f) => [bx + pose.rx * r + pose.fx * f, by + yr, bz + pose.rz * r + pose.fz * f];
+          const cIdx = pushV(...toW(0, ly, -0.195), -pose.fx, 0, -pose.fz, 0, 0, ...lCol, 0);
+          for (let k = 0; k < 14; k++) {
+            const a = (k / 14) * Math.PI * 2;
+            pushV(...toW(Math.cos(a) * 0.105, ly + Math.sin(a) * 0.105, -0.195), -pose.fx, 0, -pose.fz, 0, 0, ...lCol, 0);
+            indices.push(cIdx, cIdx + 1 + k, cIdx + 1 + ((k + 1) % 14));
+          }
+          // Visor hood (top + side cheeks clear of housing front -0.17)
+          pushLocalSlopeBox(pose, -0.13, 0.13, ly + 0.07, ly + 0.10, ly + 0.12, ly + 0.15, -0.32, -0.17, [0.11, 0.12, 0.14]);
+          pushLocalBox(pose, -0.13, -0.105, ly - 0.02, ly + 0.13, -0.30, -0.17, [0.11, 0.12, 0.14]);
+          pushLocalBox(pose,  0.105, 0.13, ly - 0.02, ly + 0.13, -0.30, -0.17, [0.11, 0.12, 0.14]);
+        }
+      } else if (spec.kind === 'street_lamp') {
+        shadowCy = pose.y + 3.0;
+        pushLocalCylinder(pose, 0, 0, -0.35, 0.65, 0.12, 0.095, 10, darkSteel);
+        pushLocalCylinder(pose, 0, 0, 0.65, 5.4, 0.085, 0.05, 10, darkSteel, sv, si);
+        // Outreach swan-neck arm + luminaire head + glowing lens (2.5cm proud below head)
+        pushLocalBeam(pose, 0, 5.25, 0, 0, 5.95, -0.58, 0.042, darkSteel, sv, si);
+        pushLocalBeam(pose, 0, 5.95, -0.58, 0, 6.08, -1.22, 0.038, darkSteel, sv, si);
+        pushLocalSlopeBox(pose, -0.14, 0.14, 5.98, 6.13, 6.02, 6.15, -1.72, -1.16, darkSteel, sv, si);
+        pushLocalBox(pose, -0.10, 0.10, 5.955, 5.982, -1.64, -1.24, [1.0, 0.95, 0.78]);
+      } else if (spec.kind === 'bus_stop') {
+        shadowCy = pose.y + 1.4;
+        pushLocalCylinder(pose, 0, 0, -0.35, 0.14, 0.10, 0.085, 8, darkSteel);
+        pushLocalCylinder(pose, 0, 0, -0.30, 2.72, 0.036, 0.036, 10, steel, sv, si);
+        pushLocalCylinder(pose, 0, 0, 2.71, 2.74, 0.042, 0.03, 8, darkSteel);
+        // Timetable display cabinet clamped mid-pole (clean 2.2-2.5cm layer separation)
+        pushLocalBox(pose, -0.20, 0.20, 1.18, 1.76, -0.08, 0.02, darkSteel, sv, si, true);
+        pushLocalBox(pose, -0.17, 0.17, 1.22, 1.72, -0.105, -0.078, euWhite);
+        pushLocalBox(pose, -0.14, 0.14, 1.62, 1.69, -0.125, -0.102, euBlue);
+        pushSignPlate3d(pose, 0, 2.45, -0.084, 0.85, 0.85, roadSignOutline('square'), spec.atlasKey, true, sv, si);
+      } else if (spec.kind === 'shelter') {
+        shadowCy = pose.y + 1.2;
+        const w = 1.25, fFront = -0.58, fBack = 0.62;
+        const corners = [[-w, fFront], [w, fFront], [-w, fBack], [w, fBack]];
+        for (const [cr, cf] of corners) {
+          const gy = groundAt(x + pose.rx * cr + pose.fx * cf, z + pose.rz * cr + pose.fz * cf);
+          const bot = gy !== undefined ? gy - pose.y - 0.25 : -0.35;
+          pushLocalCylinder(pose, cr, cf, bot, 2.28, 0.045, 0.045, 8, darkSteel, sv, si);
+        }
+        // Rear & side glass panels with frames
+        const glass = [0.48, 0.60, 0.68];
+        pushLocalBox(pose, -w + 0.04, w - 0.04, 0.18, 2.15, fBack - 0.015, fBack + 0.015, glass, sv, si, true);
+        pushLocalBox(pose, -0.03, 0.03, 0.15, 2.22, fBack - 0.03, fBack + 0.03, darkSteel);
+        pushLocalBox(pose, -w - 0.015, -w + 0.015, 0.18, 2.15, fFront + 0.08, fBack - 0.04, glass, sv, si, true);
+        pushLocalBox(pose, w - 0.015, w + 0.015, 0.18, 2.15, fFront + 0.08, fBack - 0.04, glass, sv, si, true);
+        // Sloped canopy roof + non-overlapping ceiling soffit underneath
+        pushLocalSlopeBox(pose, -w - 0.18, w + 0.18, 2.26, 2.38, 2.16, 2.26, fFront - 0.22, fBack + 0.14, darkSteel, sv, si);
+        pushLocalSlopeBox(pose, -w - 0.14, w + 0.14, 2.21, 2.24, 2.11, 2.14, fFront - 0.18, fBack + 0.10, [0.76, 0.79, 0.82]);
+        // Inner passenger bench
+        pushLocalBox(pose, -0.88, 0.88, 0.44, 0.49, 0.18, 0.48, [0.47, 0.28, 0.15], sv, si, true);
+        pushLocalBox(pose, -0.72, -0.64, -0.15, 0.44, 0.26, 0.42, darkSteel);
+        pushLocalBox(pose, 0.64, 0.72, -0.15, 0.44, 0.26, 0.42, darkSteel);
+        if (spec.isBus && spec.atlasKey) {
+          pushLocalCylinder(pose, w + 0.35, fFront, -0.30, 2.65, 0.035, 0.035, 8, steel, sv, si);
+          pushSignPlate3d(pose, w + 0.35, 2.42, fFront - 0.082, 0.80, 0.80, roadSignOutline('square'), spec.atlasKey, true, sv, si);
+        }
+      } else if (spec.kind === 'rail_crossing') {
+        shadowCy = pose.y + 1.4;
+        // Red & white striped post + 3D St. Andrew's Cross (Andreaskreuz)
+        for (let s = 0; s < 5; s++) {
+          const sy0 = s === 0 ? -0.35 : s * 0.50;
+          const sy1 = (s + 1) * 0.50;
+          pushLocalCylinder(pose, 0, 0, sy0, sy1, 0.042, 0.042, 10, s % 2 === 0 ? euRed : euWhite);
+        }
+        pushShadowHex(sv, si, [
+          [pose.x - anchorX + pose.rx * -0.042 + pose.fx * -0.042, pose.y + 2.50, pose.z - anchorZ + pose.rz * -0.042 + pose.fz * -0.042],
+          [pose.x - anchorX + pose.rx *  0.042 + pose.fx * -0.042, pose.y + 2.50, pose.z - anchorZ + pose.rz *  0.042 + pose.fz * -0.042],
+          [pose.x - anchorX + pose.rx *  0.042 + pose.fx * -0.042, pose.y - 0.35, pose.z - anchorZ + pose.rz *  0.042 + pose.fz * -0.042],
+          [pose.x - anchorX + pose.rx * -0.042 + pose.fx * -0.042, pose.y - 0.35, pose.z - anchorZ + pose.rz * -0.042 + pose.fz * -0.042],
+          [pose.x - anchorX + pose.rx * -0.042 + pose.fx *  0.042, pose.y + 2.50, pose.z - anchorZ + pose.rz * -0.042 + pose.fz *  0.042],
+          [pose.x - anchorX + pose.rx *  0.042 + pose.fx *  0.042, pose.y + 2.50, pose.z - anchorZ + pose.rz *  0.042 + pose.fz *  0.042],
+          [pose.x - anchorX + pose.rx *  0.042 + pose.fx *  0.042, pose.y - 0.35, pose.z - anchorZ + pose.rz *  0.042 + pose.fz *  0.042],
+          [pose.x - anchorX + pose.rx * -0.042 + pose.fx *  0.042, pose.y - 0.35, pose.z - anchorZ + pose.rz * -0.042 + pose.fz *  0.042],
+        ], 0, 1, 0);
+        // Two crossed diagonal blades (slightly staggered in f so blades don't Z-fight at center)
+        for (const signR of [1, -1]) {
+          const cf = signR > 0 ? -0.065 : -0.085;
+          pushLocalBeam(pose, -0.44 * signR, 2.10, cf, -0.26 * signR, 2.22, cf, 0.055, euRed);
+          pushLocalBeam(pose, -0.26 * signR, 2.22, cf,  0.26 * signR, 2.52, cf, 0.055, euWhite);
+          pushLocalBeam(pose,  0.26 * signR, 2.52, cf,  0.44 * signR, 2.64, cf, 0.055, euRed);
+          const bx = pose.x - anchorX, by = pose.y, bz = pose.z - anchorZ;
+          const toW = (r, yr, f) => [bx + pose.rx * r + pose.fx * f, by + yr, bz + pose.rz * r + pose.fz * f];
+          pushShadowQuad(sv, si,
+            toW(-0.44 * signR, 2.16, cf), toW(0.44 * signR, 2.70, cf),
+            toW(0.44 * signR, 2.58, cf), toW(-0.44 * signR, 2.04, cf),
+            -pose.fx, 0, -pose.fz
+          );
+        }
+      } else if (spec.kind === 'height_restrictor') {
+        shadowCy = pose.y + 1.4;
+        const hs = 1.65, topH = 2.45;
+        for (const sr of [-hs, hs]) {
+          const gy = groundAt(x + pose.rx * sr, z + pose.rz * sr);
+          const bot = gy !== undefined ? gy - pose.y - 0.25 : -0.35;
+          pushLocalBox(pose, sr - 0.08, sr + 0.08, bot, topH + 0.18, -0.08, 0.08, euYellow, sv, si, true);
+          pushLocalBox(pose, sr - 0.10, sr + 0.10, 0.15, 0.45, -0.10, 0.10, darkSteel);
+          pushLocalBox(pose, sr - 0.10, sr + 0.10, 0.75, 1.05, -0.10, 0.10, darkSteel);
+        }
+        // Striped overhead crossbar
+        const segs = 10, segW = (hs * 2) / segs;
+        for (let i = 0; i < segs; i++) {
+          pushLocalBox(pose, -hs + i * segW, -hs + (i + 1) * segW, topH - 0.10, topH + 0.10, -0.07, 0.07, i % 2 === 0 ? euRed : euWhite);
+        }
+        pushShadowHex(sv, si, [
+          [pose.x - anchorX + pose.rx * -hs + pose.fx * -0.07, pose.y + topH + 0.10, pose.z - anchorZ + pose.rz * -hs + pose.fz * -0.07],
+          [pose.x - anchorX + pose.rx *  hs + pose.fx * -0.07, pose.y + topH + 0.10, pose.z - anchorZ + pose.rz *  hs + pose.fz * -0.07],
+          [pose.x - anchorX + pose.rx *  hs + pose.fx * -0.07, pose.y + topH - 0.10, pose.z - anchorZ + pose.rz *  hs + pose.fz * -0.07],
+          [pose.x - anchorX + pose.rx * -hs + pose.fx * -0.07, pose.y + topH - 0.10, pose.z - anchorZ + pose.rz * -hs + pose.fz * -0.07],
+          [pose.x - anchorX + pose.rx * -hs + pose.fx *  0.07, pose.y + topH + 0.10, pose.z - anchorZ + pose.rz * -hs + pose.fz *  0.07],
+          [pose.x - anchorX + pose.rx *  hs + pose.fx *  0.07, pose.y + topH + 0.10, pose.z - anchorZ + pose.rz *  hs + pose.fz *  0.07],
+          [pose.x - anchorX + pose.rx *  hs + pose.fx *  0.07, pose.y + topH - 0.10, pose.z - anchorZ + pose.rz *  hs + pose.fz *  0.07],
+          [pose.x - anchorX + pose.rx * -hs + pose.fx *  0.07, pose.y + topH - 0.10, pose.z - anchorZ + pose.rz * -hs + pose.fz *  0.07],
+        ], 0, 1, 0);
+        if (spec.atlasKey) {
+          pushSignPlate3d(pose, 0, topH, -0.122, 0.82, 0.82, roadSignOutline('circle'), spec.atlasKey, false, sv, si);
+        }
+      } else if (spec.kind === 'barrier') {
+        shadowCy = pose.y + 0.6;
+        if (spec.variant === 'gate') {
+          const halfW = 1.45;
+          const gyL = groundAt(x - pose.rx * halfW, z - pose.rz * halfW);
+          const gyR = groundAt(x + pose.rx * halfW, z + pose.rz * halfW);
+          pushLocalCylinder(pose, -halfW, 0, (gyL !== undefined ? gyL - pose.y - 0.25 : -0.35), 1.15, 0.06, 0.06, 8, darkSteel, sv, si);
+          pushLocalCylinder(pose,  halfW, 0, (gyR !== undefined ? gyR - pose.y - 0.25 : -0.35), 1.08, 0.05, 0.05, 8, darkSteel, sv, si);
+          const segs = 8, sw = (halfW * 2) / segs;
+          for (let i = 0; i < segs; i++) {
+            const col = i % 2 === 0 ? euRed : euWhite;
+            pushLocalBox(pose, -halfW + i * sw, -halfW + (i + 1) * sw, 0.90, 1.02, -0.03, 0.03, col);
+            pushLocalBox(pose, -halfW + i * sw, -halfW + (i + 1) * sw, 0.42, 0.50, -0.025, 0.025, col);
+          }
+          const bx = pose.x - anchorX, by = pose.y, bz = pose.z - anchorZ;
+          const toW = (r, yr, f) => [bx + pose.rx * r + pose.fx * f, by + yr, bz + pose.rz * r + pose.fz * f];
+          pushShadowHex(sv, si, [
+            toW(-halfW, 1.02, -0.03), toW(halfW, 1.02, -0.03), toW(halfW, 0.90, -0.03), toW(-halfW, 0.90, -0.03),
+            toW(-halfW, 1.02,  0.03), toW(halfW, 1.02,  0.03), toW(halfW, 0.90,  0.03), toW(-halfW, 0.90,  0.03),
+          ], 0, 1, 0);
+          pushShadowHex(sv, si, [
+            toW(-halfW, 0.50, -0.025), toW(halfW, 0.50, -0.025), toW(halfW, 0.42, -0.025), toW(-halfW, 0.42, -0.025),
+            toW(-halfW, 0.50,  0.025), toW(halfW, 0.50,  0.025), toW(halfW, 0.42,  0.025), toW(-halfW, 0.42,  0.025),
+          ], 0, 1, 0);
+          pushLocalBeam(pose, -halfW, 0.22, 0, halfW * 0.45, 0.94, 0, 0.026, steel);
+          pushLocalBox(pose, halfW - 0.08, halfW + 0.08, 0.45, 0.95, -0.04, 0.04, euYellow);
+        } else if (spec.variant === 'wall') {
+          const w = 1.45;
+          const stone = [0.54, 0.53, 0.49];
+          const stoneDark = [0.43, 0.42, 0.39];
+          const gyL = groundAt(x - pose.rx * w, z - pose.rz * w);
+          const gyR = groundAt(x + pose.rx * w, z + pose.rz * w);
+          const bot = Math.min(gyL !== undefined ? gyL - pose.y : 0, gyR !== undefined ? gyR - pose.y : 0) - 0.25;
+          pushLocalSlopeBox(pose, -w, w, bot, 0.96, bot, 0.96, -0.22, 0.22, stone, sv, si);
+          for (let i = -3; i <= 3; i++) {
+            pushLocalBox(pose, i * 0.40 - 0.18, i * 0.40 + 0.18, 0.96, 1.09, -0.24, 0.24, i % 2 === 0 ? stoneDark : stone);
+          }
+        } else if (spec.variant === 'fence') {
+          const wood = [0.46, 0.31, 0.18];
+          const postRs = [-1.35, 0, 1.35];
+          for (const pr of postRs) {
+            const gy = groundAt(x + pose.rx * pr, z + pose.rz * pr);
+            const bot = gy !== undefined ? gy - pose.y - 0.25 : -0.35;
+            pushLocalBox(pose, pr - 0.06, pr + 0.06, bot, 1.10, -0.06, 0.06, wood, sv, si, true);
+          }
+          pushLocalBox(pose, -1.42, 1.42, 0.86, 0.97, -0.03, 0.03, wood, sv, si, true);
+          pushLocalBox(pose, -1.42, 1.42, 0.46, 0.57, -0.03, 0.03, wood, sv, si, true);
+        } else if (spec.variant === 'hedge') {
+          pushLocalBox(pose, -1.40, 1.40, -0.25, 1.05, -0.34, 0.34, [0.16, 0.34, 0.14], sv, si, true);
+          pushLocalBox(pose, -1.32, 1.32, 0.95, 1.22, -0.28, 0.28, [0.20, 0.40, 0.17], sv, si, true);
+        } else if (spec.variant === 'cycle_barrier') {
+          for (const [rOff, fOff] of [[-0.35, -0.35], [0.35, 0.35]]) {
+            pushLocalCylinder(pose, rOff - 0.65, fOff, -0.25, 0.95, 0.03, 0.03, 8, steel, sv, si);
+            pushLocalCylinder(pose, rOff + 0.65, fOff, -0.25, 0.95, 0.03, 0.03, 8, steel, sv, si);
+            pushLocalBeam(pose, rOff - 0.65, 0.95, fOff, rOff + 0.65, 0.95, fOff, 0.03, steel, sv, si);
+            pushLocalBeam(pose, rOff - 0.65, 0.52, fOff, rOff + 0.65, 0.52, fOff, 0.022, steel);
+          }
+        } else if (spec.variant === 'block') {
+          pushLocalBox(pose, -0.65, 0.65, -0.15, 0.24, -0.28, 0.28, concrete, sv, si, true);
+          pushLocalSlopeBox(pose, -0.65, 0.65, 0.24, 0.72, 0.24, 0.72, -0.20, 0.20, concrete, sv, si);
+          pushLocalBox(pose, -0.12, 0.12, 0.72, 0.78, -0.10, 0.10, euYellow);
+        } else {
+          // EU Bollard
+          pushLocalCylinder(pose, 0, 0, -0.25, 0.85, 0.075, 0.072, 12, darkSteel, sv, si);
+          pushLocalCylinder(pose, 0, 0, 0.56, 0.66, 0.078, 0.078, 12, euRed);
+          pushLocalCylinder(pose, 0, 0, 0.68, 0.77, 0.078, 0.078, 12, euWhite);
+          pushLocalCylinder(pose, 0, 0, 0.85, 0.89, 0.072, 0.02, 12, darkSteel);
+        }
+      } else if (spec.kind === 'traffic_calming') {
+        shadowCy = pose.y + 0.2;
+        if (spec.variant === 'rumble_strip') {
+          for (const rf of [-0.42, -0.14, 0.14, 0.42]) {
+            pushLocalBox(pose, -1.15, 1.15, -0.04, 0.045, rf - 0.07, rf + 0.07, euYellow);
+          }
+        } else if (spec.variant === 'island') {
+          pushLocalBox(pose, -0.45, 0.45, -0.10, 0.14, -0.95, 0.95, concrete);
+          pushLocalCylinder(pose, 0, 0, 0.14, 0.92, 0.08, 0.07, 10, euBlue, sv, si);
+          pushLocalCylinder(pose, 0, 0, 0.74, 0.88, 0.085, 0.085, 10, euWhite);
+        } else {
+          // Speed hump / cushion
+          pushLocalSlopeBox(pose, -1.15, 1.15, -0.06, 0.09, -0.06, 0.09, -0.52, 0.52, [0.18, 0.19, 0.21]);
+          for (const rMark of [-0.72, -0.24, 0.24, 0.72]) {
+            pushLocalBox(pose, rMark - 0.10, rMark + 0.10, 0.07, 0.115, -0.28, 0.28, euYellow);
+          }
+        }
+      } else if (spec.kind === 'waste_basket') {
+        shadowCy = pose.y + 0.6;
+        pushLocalCylinder(pose, 0, 0, -0.25, 0.92, 0.035, 0.035, 8, darkSteel);
+        pushLocalCylinder(pose, 0, 0, 0.30, 0.88, 0.20, 0.21, 12, [0.12, 0.36, 0.22], sv, si);
+        pushLocalCylinder(pose, 0, 0, 0.98, 1.14, 0.22, 0.12, 12, darkSteel, sv, si);
+        pushLocalBox(pose, -0.06, 0.06, 0.86, 1.00, 0.15, 0.20, darkSteel);
+      } else if (spec.kind === 'drinking_water') {
+        shadowCy = pose.y + 0.6;
+        pushLocalCylinder(pose, 0, 0, -0.25, 0.12, 0.20, 0.18, 10, concrete);
+        pushLocalCylinder(pose, 0, 0, 0.12, 0.94, 0.11, 0.09, 10, [0.12, 0.32, 0.22], sv, si);
+        pushLocalCylinder(pose, 0, -0.18, 0.62, 0.72, 0.10, 0.16, 10, [0.16, 0.38, 0.26], sv, si);
+        pushLocalBox(pose, -0.025, 0.025, 0.76, 0.82, -0.18, -0.05, [0.80, 0.64, 0.24]);
+        pushLocalCylinder(pose, 0, 0, 0.94, 1.04, 0.10, 0.02, 10, [0.12, 0.32, 0.22]);
+      } else if (spec.kind === 'bicycle_parking') {
+        shadowCy = pose.y + 1.0;
+        for (const hr of [-0.72, 0, 0.72]) {
+          pushLocalCylinder(pose, hr, -0.34, -0.25, 0.78, 0.025, 0.025, 8, steel, sv, si);
+          pushLocalCylinder(pose, hr,  0.34, -0.25, 0.78, 0.025, 0.025, 8, steel, sv, si);
+          pushLocalBeam(pose, hr, 0.78, -0.34, hr, 0.78, 0.34, 0.025, steel, sv, si);
+        }
+        pushLocalCylinder(pose, 1.08, 0, -0.25, 2.25, 0.032, 0.032, 8, steel, sv, si);
+        pushSignPlate3d(pose, 1.08, 2.02, -0.080, 0.78, 0.78, roadSignOutline('square'), spec.atlasKey, true, sv, si);
+      } else if (spec.kind === 'telephone') {
+        shadowCy = pose.y + 1.1;
+        const bodyCol = spec.variant === 'sos' ? euOrange : [0.22, 0.44, 0.72];
+        pushLocalBox(pose, -0.22, 0.22, -0.25, 0.95, -0.16, 0.16, darkSteel, sv, si, true);
+        pushLocalBox(pose, -0.26, 0.26, 0.95, 2.02, -0.22, 0.22, bodyCol, sv, si, true);
+        pushLocalBox(pose, -0.18, 0.18, 1.15, 1.72, -0.245, -0.215, darkSteel);
+        pushLocalBox(pose, -0.28, 0.28, 2.02, 2.14, -0.26, 0.24, euWhite, sv, si, true);
+      } else if (spec.kind === 'hydrant') {
+        shadowCy = pose.y + 0.5;
+        pushLocalCylinder(pose, 0, 0, -0.20, 0.06, 0.14, 0.14, 10, darkSteel);
+        pushLocalCylinder(pose, 0, 0, 0.06, 0.76, 0.10, 0.095, 12, euRed, sv, si);
+        pushLocalCylinder(pose, 0, 0, 0.76, 0.85, 0.11, 0.04, 12, euRed);
+        pushLocalBox(pose, -0.16, 0.16, 0.48, 0.58, -0.045, 0.045, steel);
+        pushLocalBox(pose, -0.045, 0.045, 0.48, 0.58, -0.16, -0.05, steel);
+      } else if (spec.kind === 'emergency_box') {
+        shadowCy = pose.y + 1.0;
+        pushLocalCylinder(pose, 0, 0, -0.25, 1.55, 0.036, 0.036, 8, steel, sv, si);
+        pushLocalBox(pose, -0.22, 0.22, 1.15, 1.62, -0.12, 0.06, [0.10, 0.62, 0.28], sv, si, true);
+        // Non-overlapping 3-piece white cross, 2.5cm proud of green housing
+        pushLocalBox(pose, -0.10, 0.10, 1.35, 1.41, -0.145, -0.118, euWhite);
+        pushLocalBox(pose, -0.03, 0.03, 1.41, 1.48, -0.145, -0.118, euWhite);
+        pushLocalBox(pose, -0.03, 0.03, 1.28, 1.35, -0.145, -0.118, euWhite);
+      } else if (spec.kind === 'milestone') {
+        shadowCy = pose.y + 0.5;
+        pushLocalBox(pose, -0.18, 0.18, -0.20, 0.72, -0.10, 0.10, euWhite, sv, si, true);
+        pushLocalBox(pose, -0.18, 0.18, 0.72, 0.94, -0.10, 0.10, euRed, sv, si, true);
+        pushLocalBox(pose, -0.14, 0.14, 0.42, 0.56, -0.122, -0.098, darkSteel);
+      } else if (spec.kind === 'speed_camera') {
+        shadowCy = pose.y + 1.8;
+        pushLocalCylinder(pose, 0, 0, -0.35, 3.05, 0.065, 0.055, 10, steel, sv, si);
+        pushLocalBox(pose, -0.22, 0.22, 2.75, 3.36, -0.18, 0.18, euYellow, sv, si, true);
+        pushLocalBox(pose, -0.24, 0.24, 3.36, 3.43, -0.25, 0.19, darkSteel, sv, si, true);
+        pushLocalBox(pose, -0.09, 0.09, 3.10, 3.24, -0.208, -0.178, darkSteel);
+        pushLocalBox(pose, -0.08, 0.08, 2.86, 3.00, -0.208, -0.178, [0.95, 0.90, 0.65]);
+      } else if (spec.kind === 'information') {
+        shadowCy = pose.y + 1.2;
+        const w = 0.58;
+        const wood = [0.42, 0.27, 0.15];
+        for (const pr of [-w, w]) {
+          const gy = groundAt(x + pose.rx * pr, z + pose.rz * pr);
+          pushLocalBox(pose, pr - 0.055, pr + 0.055, gy !== undefined ? gy - pose.y - 0.25 : -0.35, 2.08, -0.055, 0.055, wood, sv, si, true);
+        }
+        pushLocalSlopeBox(pose, -w - 0.14, w + 0.14, 2.08, 2.20, 2.04, 2.14, -0.22, 0.22, wood, sv, si);
+        pushLocalBox(pose, -w + 0.04, w - 0.04, 1.05, 1.95, -0.03, 0.03, wood, sv, si, true);
+        pushSignPlate3d(pose, 0, 1.50, -0.078, 1.40, 1.40, roadSignOutline('route'), spec.atlasKey, false, sv, si);
+      } else if (spec.kind === 'viewpoint') {
+        shadowCy = pose.y + 1.0;
+        pushLocalBox(pose, -0.32, 0.32, -0.25, 0.96, -0.22, 0.22, concrete, sv, si, true);
+        pushLocalSlopeBox(pose, -0.36, 0.36, 0.96, 1.04, 1.06, 1.14, -0.26, 0.26, [0.46, 0.34, 0.20], sv, si);
+        pushLocalCylinder(pose, 0.56, 0, -0.25, 2.15, 0.032, 0.032, 8, steel, sv, si);
+        pushSignPlate3d(pose, 0.56, 1.92, -0.080, 0.98, 0.98, roadSignOutline('route'), spec.atlasKey, true, sv, si);
+      } else {
+        // Default / EU Road Sign on single or twin tubular steel posts
+        const signH = 2.38;
+        shadowCy = pose.y + 1.4;
+        const outline = roadSignOutline(spec.shape);
+        if (spec.twinPost) {
+          for (const pr of [-0.34, 0.34]) {
+            const gy = groundAt(x + pose.rx * pr, z + pose.rz * pr);
+            pushLocalCylinder(pose, pr, 0, gy !== undefined ? gy - pose.y - 0.25 : -0.35, signH + 0.12, 0.032, 0.032, 8, steel, sv, si);
+            pushLocalCylinder(pose, pr, 0, signH + 0.11, signH + 0.135, 0.038, 0.025, 8, darkSteel);
+          }
+          pushLocalBox(pose, -0.36, 0.36, signH - 0.12, signH - 0.08, -0.035, 0.032, darkSteel);
+          pushLocalBox(pose, -0.36, 0.36, signH + 0.08, signH + 0.12, -0.035, 0.032, darkSteel);
+          pushSignPlate3d(pose, 0, signH, -0.082, spec.scaleW, spec.scaleH, outline, spec.atlasKey, false, sv, si);
+        } else {
+          const postTop = spec.beacon ? signH + 0.62 : signH + 0.18;
+          pushLocalCylinder(pose, 0, 0, -0.35, postTop, 0.034, 0.034, 10, steel, sv, si);
+          pushLocalCylinder(pose, 0, 0, postTop - 0.01, postTop + 0.02, 0.04, 0.028, 8, darkSteel);
+          if (spec.beacon) {
+            pushLocalCylinder(pose, 0, 0, postTop + 0.02, postTop + 0.28, 0.12, 0.12, 10, [0.98, 0.72, 0.10], sv, si);
+          }
+          pushSignPlate3d(pose, 0, signH, -0.082, spec.scaleW, spec.scaleH, outline, spec.atlasKey, true, sv, si);
+        }
+      }
+
+      if (si.length > 0) {
+        shadowParts.push({
+          cx: pose.x,
+          cy: shadowCy,
+          cz: pose.z,
+          verts: new Float32Array(sv),
+          indices: new Uint32Array(si),
+        });
+      }
+    }
+
+    const solidIndexCount = indices.length;
+    const roadIndexCount = roadIndices.length;
+    const idxData = new Uint32Array(solidIndexCount + roadIndexCount);
+    idxData.set(indices, 0);
+    idxData.set(roadIndices, solidIndexCount);
 
     return {
       anchorX,
       anchorZ,
       vertData: new Float32Array(verts),
-      idxData: new Uint32Array(indices),
-      indexCount: indices.length,
+      idxData,
+      solidIndexCount,
+      roadIndexCount,
+      indexCount: idxData.length,
       shadowParts,
       usedClimbs,
+      appearances,
     };
   }
 
@@ -4398,6 +6548,7 @@ fn fs(in: VsOut) -> @location(0) vec4f {
             if (parsed && parsed !== arch3d.depthFormat) {
               arch3d.depthFormat = parsed;
               arch3d.pipe = null;
+              arch3d.roadPipe = null;
               arch3d.pipeKey = '';
             }
           }
@@ -4407,6 +6558,7 @@ fn fs(in: VsOut) -> @location(0) vec4f {
             if ((sc === 1 || sc === 4) && sc !== arch3d.sampleCount) {
               arch3d.sampleCount = sc;
               arch3d.pipe = null;
+              arch3d.roadPipe = null;
               arch3d.pipeKey = '';
             }
           }
@@ -4416,38 +6568,131 @@ fn fs(in: VsOut) -> @location(0) vec4f {
     };
   }
 
-  function destroyArchDynamicBuffers() {
+  function destroyArchDynamicBuffers(keepTextures = false) {
     if (arch3d.vbuf) { try { arch3d.vbuf.destroy(); } catch {} arch3d.vbuf = null; }
     if (arch3d.ibuf) { try { arch3d.ibuf.destroy(); } catch {} arch3d.ibuf = null; }
-    if (arch3d.atlasTex) { try { arch3d.atlasTex.destroy(); } catch {} arch3d.atlasTex = null; }
+    if (!keepTextures) {
+      if (arch3d.bannerTex) { try { arch3d.bannerTex.destroy(); } catch {} arch3d.bannerTex = null; }
+      if (arch3d.signTex) { try { arch3d.signTex.destroy(); } catch {} arch3d.signTex = null; }
+      arch3d.texBuiltKey = '';
+    }
     arch3d.bindGroup = null;
+    arch3d.solidIndexCount = 0;
+    arch3d.roadIndexCount = 0;
     arch3d.indexCount = 0;
     arch3d.shadowParts = [];
     archShadow.activeKey = '';
     archShadow.hasGeo = false;
   }
 
-  function uploadArchResources(gpu) {
-    if (!arch3d.sourceRoute || !arch3d.sourceClimbs.length) {
-      destroyArchDynamicBuffers();
-      arch3d.builtKey = arch3d.sourceKey;
-      return false;
-    }
-    const maxDim = (gpu.limits && gpu.limits.maxTextureDimension2D) ? gpu.limits.maxTextureDimension2D : 8192;
-    const maxClimbs = Math.max(1, Math.min(32, Math.floor(Math.min(8192, maxDim) / 160)));
-    const geo = buildArchesGeometry(arch3d.sourceRoute, arch3d.sourceClimbs, maxClimbs);
-    if (!geo || geo.indexCount === 0) {
-      destroyArchDynamicBuffers();
-      arch3d.builtKey = arch3d.sourceKey;
-      return false;
-    }
-    const atlas = createBannerAtlasCanvas(geo.usedClimbs);
-    if (!atlas) return false;
+  function uploadTextureArrayWithMips(gpu, label, width, height, layerCount, drawLayerFn) {
+    const count = Math.max(1, layerCount);
+    const mipLevels = Math.floor(Math.log2(Math.max(width, height))) + 1;
+    const tex = gpu.createTexture({
+      label,
+      size: [width, height, count],
+      mipLevelCount: mipLevels,
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
 
-    destroyArchDynamicBuffers();
+    const canvases = [];
+    const ctxs = [];
+    for (let lvl = 0; lvl < mipLevels; lvl++) {
+      const mw = Math.max(1, width >> lvl);
+      const mh = Math.max(1, height >> lvl);
+      const c = document.createElement('canvas');
+      c.width = mw;
+      c.height = mh;
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+      }
+      canvases.push(c);
+      ctxs.push(ctx);
+    }
+
+    for (let layer = 0; layer < count; layer++) {
+      const ctx0 = ctxs[0];
+      if (ctx0) {
+        ctx0.save();
+        ctx0.clearRect(0, 0, width, height);
+        if (drawLayerFn) drawLayerFn(ctx0, layer, width, height);
+        ctx0.restore();
+      }
+      for (let lvl = 0; lvl < mipLevels; lvl++) {
+        const mw = canvases[lvl].width;
+        const mh = canvases[lvl].height;
+        if (lvl > 0 && ctxs[lvl]) {
+          ctxs[lvl].clearRect(0, 0, mw, mh);
+          ctxs[lvl].drawImage(canvases[lvl - 1], 0, 0, mw, mh);
+        }
+        gpu.queue.copyExternalImageToTexture(
+          { source: canvases[lvl] },
+          { texture: tex, mipLevel: lvl, origin: [0, 0, layer] },
+          [mw, mh, 1]
+        );
+      }
+    }
+    return tex;
+  }
+
+  function uploadArchResources(gpu, camWorldX = NaN, camWorldZ = NaN) {
+    const climbs = S.climb_arches_3d ? arch3d.sourceClimbs : [];
+    const stops = arch3d.previewStop ? [...arch3d.osmRoadObjects, arch3d.previewStop] : arch3d.osmRoadObjects;
+    if (!stops.length && (!arch3d.sourceRoute || !climbs.length)) {
+      destroyArchDynamicBuffers(false);
+      arch3d.builtKey = arch3d.sourceKey;
+      return false;
+    }
+    const maxLayers = Math.max(1, (gpu.limits && gpu.limits.maxTextureArrayLayers) || 256);
+    const maxClimbs = Math.min(32, Math.floor(maxLayers / 2));
+    const orientRoute = arch3d.sourceRoute || arch3d.orientRoute || cachedRoute || resolveRoute()?.route || window.btApp?.route?.routeData?.pathNodes || null;
+    const geo = buildArchesGeometry(arch3d.sourceRoute, climbs, maxClimbs, stops, window.btApp?.tiles, orientRoute, camWorldX, camWorldZ, maxLayers);
+    arch3d.orientedForRoute = Boolean(getOrientPoints(orientRoute));
+    if (!geo || geo.indexCount === 0) {
+      destroyArchDynamicBuffers(false);
+      arch3d.builtKey = arch3d.sourceKey;
+      return false;
+    }
+
+    const needTextures = arch3d.texBuiltKey !== arch3d.sourceKey || !arch3d.bannerTex || !arch3d.signTex;
+    destroyArchDynamicBuffers(!needTextures);
+
+    if (needTextures) {
+      const bannerCount = geo.usedClimbs.length * 2;
+      arch3d.bannerTex = uploadTextureArrayWithMips(
+        gpu, 'terra_climb_arch_banners', 1024, 160, bannerCount,
+        geo.usedClimbs.length > 0
+          ? (ctx, layer, w, h) => {
+              const climb = geo.usedClimbs[layer >> 1];
+              if (!climb) return;
+              if ((layer & 1) === 0) drawStartBannerCell(ctx, 0, 0, w, h, climb);
+              else drawSummitBannerCell(ctx, 0, 0, w, h, climb);
+            }
+          : null
+      );
+
+      const signKeys = Array.from(geo.appearances.keys()).slice(0, maxLayers);
+      arch3d.signTex = uploadTextureArrayWithMips(
+        gpu, 'terra_climb_arch_signs', 256, 256, signKeys.length,
+        signKeys.length > 0
+          ? (ctx, layer, w, h) => {
+              const key = signKeys[layer];
+              if (!key) return;
+              ctx.scale(w / 160, h / 160);
+              paintRoadSign(ctx, key);
+            }
+          : null
+      );
+      arch3d.texBuiltKey = arch3d.sourceKey;
+    }
 
     arch3d.anchorX = geo.anchorX;
     arch3d.anchorZ = geo.anchorZ;
+    arch3d.solidIndexCount = geo.solidIndexCount;
+    arch3d.roadIndexCount = geo.roadIndexCount;
     arch3d.indexCount = geo.indexCount;
     arch3d.shadowParts = geo.shadowParts || [];
 
@@ -4465,48 +6710,14 @@ fn fs(in: VsOut) -> @location(0) vec4f {
     });
     gpu.queue.writeBuffer(arch3d.ibuf, 0, geo.idxData);
 
-    const w0 = atlas.canvas.width;
-    const h0 = atlas.canvas.height;
-    const mipLevels = (w0 >= 8 && h0 >= 8 && (w0 % 8 === 0) && (h0 % 8 === 0)) ? 4 : 1;
-    arch3d.atlasTex = gpu.createTexture({
-      label: 'terra_climb_arch_atlas',
-      size: [w0, h0, 1],
-      mipLevelCount: mipLevels,
-      format: 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
-    });
-
-    // Upload crisp Canvas2D mipmap chain so overhead sign lettering stays shimmer-free at every distance
-    let curCanvas = atlas.canvas;
-    for (let lvl = 0; lvl < mipLevels; lvl++) {
-      const mw = Math.max(1, w0 >> lvl);
-      const mh = Math.max(1, h0 >> lvl);
-      if (lvl > 0) {
-        const nextC = document.createElement('canvas');
-        nextC.width = mw;
-        nextC.height = mh;
-        const nctx = nextC.getContext('2d');
-        if (nctx) {
-          nctx.imageSmoothingEnabled = true;
-          nctx.imageSmoothingQuality = 'high';
-          nctx.drawImage(curCanvas, 0, 0, mw, mh);
-        }
-        curCanvas = nextC;
-      }
-      gpu.queue.copyExternalImageToTexture(
-        { source: curCanvas },
-        { texture: arch3d.atlasTex, mipLevel: lvl },
-        [mw, mh]
-      );
-    }
-
     arch3d.bindGroup = gpu.createBindGroup({
       label: 'terra_climb_arch_bg',
       layout: arch3d.bgl,
       entries: [
         { binding: 0, resource: { buffer: arch3d.ubuf } },
         { binding: 1, resource: arch3d.sampler },
-        { binding: 2, resource: arch3d.atlasTex.createView() },
+        { binding: 2, resource: arch3d.bannerTex.createView({ dimension: '2d-array' }) },
+        { binding: 3, resource: arch3d.signTex.createView({ dimension: '2d-array' }) },
       ],
     });
 
@@ -4525,7 +6736,8 @@ fn fs(in: VsOut) -> @location(0) vec4f {
         entries: [
           { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
           { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-          { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+          { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+          { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
         ],
       });
       arch3d.shaderMod = gpu.createShaderModule({ label: 'terra_climb_arch_shader', code: ARCH_WGSL });
@@ -4546,37 +6758,58 @@ fn fs(in: VsOut) -> @location(0) vec4f {
     }
 
     const key = `${colorFormat}|${depthFormat}|${sampleCount}|${reverseZ ? 'rev' : 'std'}`;
-    if (arch3d.pipe && arch3d.pipeKey === key) return true;
+    if (arch3d.pipe && arch3d.roadPipe && arch3d.pipeKey === key) return true;
+
+    const layout = gpu.createPipelineLayout({ bindGroupLayouts: [arch3d.bgl] });
+    const vertex = {
+      module: arch3d.shaderMod,
+      entryPoint: 'vs',
+      buffers: [{
+        arrayStride: 48,
+        attributes: [
+          { shaderLocation: 0, offset: 0,  format: 'float32x3' },
+          { shaderLocation: 1, offset: 12, format: 'float32x3' },
+          { shaderLocation: 2, offset: 24, format: 'float32x2' },
+          { shaderLocation: 3, offset: 32, format: 'float32x4' },
+        ],
+      }],
+    };
+    const fragment = {
+      module: arch3d.shaderMod,
+      entryPoint: 'fs',
+      targets: [{ format: colorFormat }],
+    };
 
     arch3d.pipe = gpu.createRenderPipeline({
       label: 'terra_climb_arch_pipe',
-      layout: gpu.createPipelineLayout({ bindGroupLayouts: [arch3d.bgl] }),
-      vertex: {
-        module: arch3d.shaderMod,
-        entryPoint: 'vs',
-        buffers: [{
-          arrayStride: 48,
-          attributes: [
-            { shaderLocation: 0, offset: 0,  format: 'float32x3' },
-            { shaderLocation: 1, offset: 12, format: 'float32x3' },
-            { shaderLocation: 2, offset: 24, format: 'float32x2' },
-            { shaderLocation: 3, offset: 32, format: 'float32x4' },
-          ],
-        }],
-      },
-      fragment: {
-        module: arch3d.shaderMod,
-        entryPoint: 'fs',
-        targets: [{ format: colorFormat }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      layout,
+      vertex,
+      fragment,
+      primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
       depthStencil: {
         format: depthFormat,
         depthWriteEnabled: true,
-        depthCompare: reverseZ ? 'greater-equal' : 'less-equal',
+        depthCompare: reverseZ ? 'greater' : 'less',
       },
       multisample: { count: sampleCount },
     });
+
+    arch3d.roadPipe = gpu.createRenderPipeline({
+      label: 'terra_climb_arch_road_pipe',
+      layout,
+      vertex,
+      fragment,
+      primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+      depthStencil: {
+        format: depthFormat,
+        depthWriteEnabled: false,
+        depthCompare: reverseZ ? 'greater-equal' : 'less-equal',
+        depthBias: reverseZ ? 6 : -6,
+        depthBiasSlopeScale: reverseZ ? 2 : -2,
+      },
+      multisample: { count: sampleCount },
+    });
+
     arch3d.pipeKey = key;
     return true;
   }
@@ -4592,7 +6825,8 @@ fn fs(in: VsOut) -> @location(0) vec4f {
     arch3d.origRender = origRender;
 
     eng.render = function (fs, rq) {
-      if (cleaned || arch3d.disabled || !S.climb_arches_3d || !arch3d.sourceClimbs.length) {
+      if (cleaned || arch3d.disabled ||
+          (!arch3d.previewStop && !arch3d.osmRoadObjects.length && (!S.climb_arches_3d || !arch3d.sourceClimbs.length))) {
         return origRender.call(this, fs, rq);
       }
       if (!fs || !fs.camera || !fs.camera.viewProj || !fs.origin) {
@@ -4615,16 +6849,27 @@ fn fs(in: VsOut) -> @location(0) vec4f {
         if (swapTex && swapTex.format) colorFormat = swapTex.format;
       } catch {}
 
-      // Ensure base uniform/layout exists and rebuild static arch mesh+atlas only when route/climbs/units changed
+      const ox = Number.isFinite(fs.origin[0]) ? fs.origin[0] : 0;
+      const oz = Number.isFinite(fs.origin[1]) ? fs.origin[1] : 0;
+      const cp = fs.camera.position || fs.camera.pos;
+      const camX = cp && Number.isFinite(cp[0]) ? cp[0] : (cp && Number.isFinite(cp.x) ? cp.x : 0);
+      const camY = cp && Number.isFinite(cp[1]) ? cp[1] : (cp && Number.isFinite(cp.y) ? cp.y : 2);
+      const camZ = cp && Number.isFinite(cp[2]) ? cp[2] : (cp && Number.isFinite(cp.z) ? cp.z : 0);
+      const camWorldX = ox + camX;
+      const camWorldZ = oz + camZ;
+
+      // Ensure base uniform/layout exists and rebuild mesh/textures when changed or rider moves >2 km from anchor
       const preDepthFmt = arch3d.depthFormat || 'depth24plus';
       const preSamples = arch3d.sampleCount || 4;
       const preRevZ = arch3d.reverseZ !== null ? arch3d.reverseZ : false;
       if (!ensureArchPipeline(gpu, colorFormat, preDepthFmt, preSamples, preRevZ)) {
         return origRender.call(this, fs, rq);
       }
-      if (arch3d.builtKey !== arch3d.sourceKey || !arch3d.bindGroup) {
+      const needReanchor = arch3d.indexCount > 0 &&
+        Math.hypot(camWorldX - arch3d.anchorX, camWorldZ - arch3d.anchorZ) > 2000;
+      if (arch3d.builtKey !== arch3d.sourceKey || !arch3d.bindGroup || needReanchor) {
         try {
-          if (!uploadArchResources(gpu)) return origRender.call(this, fs, rq);
+          if (!uploadArchResources(gpu, camWorldX, camWorldZ)) return origRender.call(this, fs, rq);
         } catch (e) {
           terra.log('terra-climb 3D arch build error:', e);
           arch3d.builtKey = arch3d.sourceKey;
@@ -4635,8 +6880,6 @@ fn fs(in: VsOut) -> @location(0) vec4f {
         return origRender.call(this, fs, rq);
       }
 
-      const ox = Number.isFinite(fs.origin[0]) ? fs.origin[0] : 0;
-      const oz = Number.isFinite(fs.origin[1]) ? fs.origin[1] : 0;
       const vp = fs.camera.viewProj;
       const u = arch3d.uData;
       for (let i = 0; i < 16; i++) u[i] = vp[i];
@@ -4644,19 +6887,36 @@ fn fs(in: VsOut) -> @location(0) vec4f {
       u[17] = 0;
       u[18] = arch3d.anchorZ - oz;
       u[19] = colorFormat.endsWith('-srgb') ? 1.0 : 0.0;
-      u[20] = 0.44; u[21] = 0.80; u[22] = 0.40; u[23] = 1.0;
-      const cp = fs.camera.position || fs.camera.pos;
-      u[24] = cp && Number.isFinite(cp[0]) ? cp[0] : (cp && Number.isFinite(cp.x) ? cp.x : 0);
-      u[25] = cp && Number.isFinite(cp[1]) ? cp[1] : (cp && Number.isFinite(cp.y) ? cp.y : 2);
-      u[26] = cp && Number.isFinite(cp[2]) ? cp[2] : (cp && Number.isFinite(cp.z) ? cp.z : 0);
+      const sd = fs.lighting && fs.lighting.sunDirection;
+      u[20] = sd && Number.isFinite(sd[0]) ? sd[0] : 0.44;
+      u[21] = sd && Number.isFinite(sd[1]) ? sd[1] : 0.80;
+      u[22] = sd && Number.isFinite(sd[2]) ? sd[2] : 0.40;
+      u[23] = 1.0;
+      u[24] = camX;
+      u[25] = camY;
+      u[26] = camZ;
       u[27] = 0;
+      const fog = fs.fog;
+      const fogFar = fog && Number.isFinite(fog.far) && fog.far > 10 ? fog.far : 3500;
+      const fogNear = fog && Number.isFinite(fog.near) ? fog.near : fogFar * 0.45;
+      const fogHaze = fog && Number.isFinite(fog.haze) ? fog.haze : 0.35;
+      const fogHazeFar = fog && Number.isFinite(fog.hazeFar) && fog.hazeFar > 10 ? fog.hazeFar : fogFar;
+      u[28] = fogNear;
+      u[29] = fogFar;
+      u[30] = fogHaze;
+      u[31] = fogHazeFar;
+      const cc = fs.lighting && fs.lighting.clearColor;
+      u[32] = cc && Number.isFinite(cc[0]) ? cc[0] : 0.56;
+      u[33] = cc && Number.isFinite(cc[1]) ? cc[1] : 0.68;
+      u[34] = cc && Number.isFinite(cc[2]) ? cc[2] : 0.82;
+      u[35] = 0;
       gpu.queue.writeBuffer(arch3d.ubuf, 0, u);
 
       // Inject native Biketerra shadow-only proxy draw for nearby arches so pillars & signs cast real sun shadows
       let renderRq = rq;
       if (rq && Array.isArray(rq.draws) && arch3d.featScope && arch3d.shadowParts.length > 0) {
         if (ensureArchShadowAllocated(arch3d.featScope, this)) {
-          const shDraw = updateAndBuildArchShadowDraw(rq.draws, u[24] + ox, u[26] + oz);
+          const shDraw = updateAndBuildArchShadowDraw(rq.draws, camWorldX, camWorldZ);
           if (shDraw) {
             renderRq = { ...rq, draws: rq.draws.concat([shDraw]) };
             if (!archShadow.loggedActive) {
@@ -4691,11 +6951,17 @@ fn fs(in: VsOut) -> @location(0) vec4f {
               pass.end = function () {
                 try {
                   if (ensureArchPipeline(gpu, colorFormat, depthFormat, sampleCount, reverseZ) && arch3d.bindGroup) {
-                    pass.setPipeline(arch3d.pipe);
                     pass.setBindGroup(0, arch3d.bindGroup);
                     pass.setVertexBuffer(0, arch3d.vbuf);
                     pass.setIndexBuffer(arch3d.ibuf, 'uint32');
-                    pass.drawIndexed(arch3d.indexCount);
+                    if (arch3d.solidIndexCount > 0) {
+                      pass.setPipeline(arch3d.pipe);
+                      pass.drawIndexed(arch3d.solidIndexCount, 1, 0, 0, 0);
+                    }
+                    if (arch3d.roadIndexCount > 0 && arch3d.roadPipe) {
+                      pass.setPipeline(arch3d.roadPipe);
+                      pass.drawIndexed(arch3d.roadIndexCount, 1, arch3d.solidIndexCount, 0, 0);
+                    }
                     injectedThisFrame = true;
                     if (!arch3d.loggedActive) {
                       arch3d.loggedActive = true;
@@ -4723,7 +6989,7 @@ fn fs(in: VsOut) -> @location(0) vec4f {
   }
 
   function ensureArchHook() {
-    if (cleaned || arch3d.disabled || !S.climb_arches_3d) return;
+    if (cleaned || arch3d.disabled || (!S.climb_arches_3d && !arch3d.previewStop && !arch3d.osmRoadObjects.length)) return;
     const bt = window.btApp;
     if (!bt) return;
     if (!arch3d.unhookFeature && typeof bt.addFeature === 'function') {
@@ -4744,9 +7010,14 @@ fn fs(in: VsOut) -> @location(0) vec4f {
   }
 
   function syncArchSource(route, climbs) {
+    arch3d.orientRoute = route || null;
+    if (route && arch3d.osmRoadObjects.length && !arch3d.orientedForRoute) {
+      arch3d.builtKey = null;
+      ensureArchHook();
+    }
     const unitsKey = S.units === 'imperial' ? 'imp' : 'met';
     const nextKey = route && climbs && climbs.length
-      ? `${route.totalLen.toFixed(1)}|${route.n}|${cachedClimbsKey}|${unitsKey}|${climbs.length}|${climbs[0].startDist.toFixed(1)}`
+      ? `${route.totalLen.toFixed(1)}|${route.n}|${cachedClimbsKey}|${unitsKey}|${S.climb_arches_3d}|${climbs.length}|${climbs[0].startDist.toFixed(1)}`
       : 'empty';
     if (arch3d.sourceKey !== nextKey) {
       arch3d.sourceRoute = route || null;
@@ -4769,6 +7040,9 @@ fn fs(in: VsOut) -> @location(0) vec4f {
     }
     arch3d.eng = null;
     arch3d.origRender = null;
+    arch3d.pipe = null;
+    arch3d.roadPipe = null;
+    arch3d.pipeKey = '';
     archShadow.misc = null;
     archShadow.handle = null;
     archShadow.dataMap = null;
@@ -4779,7 +7053,7 @@ fn fs(in: VsOut) -> @location(0) vec4f {
     archShadow.hasGeo = false;
     archShadow.uploading = false;
     restoreArchGpuHooks();
-    destroyArchDynamicBuffers();
+    destroyArchDynamicBuffers(false);
     if (arch3d.ubuf) { try { arch3d.ubuf.destroy(); } catch {} arch3d.ubuf = null; }
   }
 
@@ -4916,6 +7190,44 @@ fn fs(in: VsOut) -> @location(0) vec4f {
   }
 
   if (terra.settings && terra.settings.onChange) terra.settings.onChange(reloadSettings);
+  const previewStopSign = (placement = null) => {
+    if (placement) {
+      const { x, y, z, bearing } = placement;
+      if (![x, y, z, bearing].every(Number.isFinite)) {
+        throw new TypeError('Provide scene coordinates x, y, z and the face bearing in degrees clockwise from north');
+      }
+      if (!window.btApp?.engine || arch3d.disabled) {
+        return 'The WebGPU ride renderer is unavailable. Try again once the ride has loaded.';
+      }
+      arch3d.previewStop = { x, y, z, bearing, hasDirection: true };
+      ensureArchHook();
+    } else {
+      arch3d.previewStop = null;
+      if (!arch3d.osmRoadObjects.length && (!S.climb_arches_3d || !arch3d.sourceClimbs.length)) destroyArchDynamicBuffers(false);
+    }
+    arch3d.builtKey = null;
+    arch3d.texBuiltKey = null;
+    return arch3d.previewStop && { ...arch3d.previewStop };
+  };
+  window.terraPreviewStopSign = previewStopSign;
+  const setOsmRoadObjects = (stops) => {
+    arch3d.osmRoadObjects = (Array.isArray(stops) ? stops : []).slice(0, 64).filter(({ x, y, z, bearing, appearance }) =>
+      [x, y, z].every(Number.isFinite) &&
+      (bearing == null || Number.isFinite(bearing)) &&
+      typeof appearance === 'string' &&
+      (exactRoadObjectTypes.test(appearance) ||
+       /^speed:[1-9]\d{0,2}( mph)?$/.test(appearance) ||
+       (boardStyle.test(appearance) && appearance.length <= 160))
+    );
+    loadRouteSymbols(arch3d.osmRoadObjects);
+    arch3d.builtKey = null;
+    arch3d.texBuiltKey = null;
+    if (arch3d.osmRoadObjects.length) ensureArchHook();
+    else if (!arch3d.previewStop && (!S.climb_arches_3d || !arch3d.sourceClimbs.length)) {
+      destroyArchDynamicBuffers(false);
+    }
+  };
+  window.terraSetOsmRoadObjects = setOsmRoadObjects;
   reloadSettings().then(() => {
     if (cleaned) return;
     tick();
@@ -4924,6 +7236,8 @@ fn fs(in: VsOut) -> @location(0) vec4f {
 
   terra.onCleanup(() => {
     cleaned = true;
+    if (window.terraSetOsmRoadObjects === setOsmRoadObjects) delete window.terraSetOsmRoadObjects;
+    if (window.terraPreviewStopSign === previewStopSign) delete window.terraPreviewStopSign;
     if (timer) clearInterval(timer);
     cleanupArches3d();
     for (const off of graphClickCleanups) { try { off(); } catch {} }
@@ -4942,5 +7256,5 @@ fn fs(in: VsOut) -> @location(0) vec4f {
     if (ui.root.parentNode) ui.root.remove();
   });
 
-  terra.log('terra-climb (Terra ClimbPro v0.5.0) ready');
+  terra.log('terra-climb (Terra ClimbPro v0.5.8) ready');
 })();
