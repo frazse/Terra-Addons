@@ -1,0 +1,10 @@
+{
+  "id": "osm-road-signs",
+  "name": "OSM Road Signs",
+  "version": "0.4.12",
+  "category": "Scenery",
+  "description": "Place inferred speed, destination, route, turn restriction and road warning signs from Biketerra road tiles. Preview mapped signs, lights, transit stops and other roadside objects from cached or live OpenStreetMap data. Requires Terra Climb 0.5.6 or newer.",
+  "matches": ["https://biketerra.com/ride*", "https://biketerra.com/spectate/*"],
+  "js": ["main.js"],
+  "enabled": false
+}
