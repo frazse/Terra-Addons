@@ -1,3 +1,6 @@
+## 0.5.9
+- Center climb gantries and road paint using the native road nodes and full road width.
+
 ## 0.5.8
 - Normalize OSM `traffic_sign=<CC>:<ID>` codes across Nordic, European, UK, Irish, and US catalogs (`FI`, `SE`, `NO`, `DK`, `DE`, `AT`, `CH`, `FR`, `NL`, `BE`, `ES`, `IT`, `PL`, `CZ`, `SK`, `GB`/`UK`, `IE`, `US`) onto unified EU standard signs (including turn bans, mandatory left/right/ahead turns, keep-left/right, pedestrian crossings, speed limits & zones, stop/yield, priority, cycle/footpaths, parking/stopping, one-way, and city limits).
 - Refine the EU / Swedish Vienna `E12a` pedestrian crossing sign artwork (`crossing`) with a thin white perimeter border, full centered white triangle, left-facing striding pedestrian silhouette, and four perspective-slanted crosswalk stripes.

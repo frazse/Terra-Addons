@@ -2203,16 +2203,19 @@ svg.tr-cp-svg-zoomed line {
         if (!p || typeof p.x !== 'number') return null;
         pts[i] = { x: p.x, y: Number.isFinite(p.y) ? p.y : 0, z: Number.isFinite(p.z) ? p.z : 0 };
 
-        // Check for explicit road-center coordinates on the node or parallel roadList
-        let cp = null;
-        if (roadList) {
+        // The rider path can be offset or narrower than its backing road mesh.
+        const road = inner.roadNode ?? node?.roadNode;
+        const roadCenter = road?.p;
+        let cp = Number.isFinite(roadCenter?.x) && Number.isFinite(roadCenter.z) ? roadCenter : null;
+        if (cp) hasExplicitCenter = true;
+        if (!cp && roadList) {
           const rn = roadList[i];
           const ri = (rn && rn.pathNode) ? rn.pathNode : rn;
           const rp = ri && (ri.p || ri.pos || ri.position);
           if (rp && typeof rp.x === 'number') cp = rp;
         }
         if (!cp && inner) {
-          const cand = inner.roadCenter || inner.center || inner.roadPos || (inner.roadNode && inner.roadNode.p);
+          const cand = inner.roadCenter || inner.center || inner.roadPos;
           if (cand && typeof cand.x === 'number') cp = cand;
         }
         if (cp) {
@@ -2223,7 +2226,8 @@ svg.tr-cp-svg-zoomed line {
         }
 
         const rw = inner && (inner.roadWidth ?? inner.width ?? inner.w ?? (typeof inner.halfWidth === 'number' ? inner.halfWidth * 2 : null));
-        widths[i] = (typeof rw === 'number' && rw >= 3 && rw <= 24) ? rw : 6.0;
+        const nativeWidth = Number.isFinite(road?.halfWidth) ? road.halfWidth * 2 : 0;
+        widths[i] = nativeWidth > 0 ? nativeWidth : (typeof rw === 'number' && rw >= 3 && rw <= 24 ? rw : 6.0);
       }
 
       // Detect left-hand vs right-hand driving side for lane-to-centerline fallback when no explicit center exists
@@ -3889,7 +3893,7 @@ fn fs(in: VsOut) -> @location(0) vec4f {
       z: c.z + rz * shift,
       fx, fz, rx, rz,
       halfSpan,
-      roadHalfW: clamp(c.roadW * 0.46, 2.65, 5.4),
+      roadHalfW: Math.min(c.roadW * 0.46, 5.4),
       yBack: pLineBack.y,
       yFwd: pLineFwd.y,
     };
