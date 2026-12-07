@@ -1,3 +1,12 @@
+## 0.4.15
+- Move blocked traffic lights to a clear shoulder while preserving the approach bearing.
+
+## 0.4.14
+- Check the rendered route and ambient roads before placing signs and traffic lights.
+
+## 0.4.13
+- Face benches, information boards and other unrotated roadside objects toward approaching riders. Honor explicitly mapped bearings.
+
 ## 0.4.12
 - Automatically prepare scenery for uncached routes and events. Show the retry button only after a preparation failure.
 

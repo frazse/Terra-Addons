@@ -12,7 +12,24 @@ function eastScale(lat) {
 function routePoint(entry) {
   const node = entry?.pathNode ?? entry;
   const point = node?.p ?? node?.pos ?? node?.position;
-  return point && [point.x, point.y, point.z].every(Number.isFinite) ? point : null;
+  return point && [point.x, point.y, point.z].every(Number.isFinite) ? { x: point.x, y: point.y, z: point.z, halfWidth: node.halfWidth ?? entry?.halfWidth } : null;
+}
+
+function approachBearing(dx, dz) {
+  return (Math.atan2(-dx, dz) / RAD + 360) % 360;
+}
+
+function explicitBearing(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') return undefined;
+  const direction = String(value).trim().toUpperCase();
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(direction)) {
+    const degrees = Number(direction);
+    if (Number.isFinite(degrees)) return ((degrees % 360) + 360) % 360;
+  }
+  const compass = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+    'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+  const index = compass.indexOf(direction);
+  return index < 0 ? undefined : index * 22.5;
 }
 
 function nearestRoutePoint(points, x, z, maxDistance = MAX_ROUTE_DISTANCE) {
@@ -32,7 +49,8 @@ function nearestRoutePoint(points, x, z, maxDistance = MAX_ROUTE_DISTANCE) {
       const distance = Math.hypot(x - (a.x + t * dx), z - (a.z + t * dz));
       if (distance < bestDistance) {
         bestDistance = distance;
-        nearest = { distance, y: a.y + t * dy, routeMetres: distanceFromStart + t * segmentLength };
+        const widthA = a.halfWidth ?? 3.2, widthB = b.halfWidth ?? 3.2;
+        nearest = { distance, halfWidth: widthA + (widthB - widthA) * t, bearing: approachBearing(dx, dz), y: a.y + t * dy, routeMetres: distanceFromStart + t * segmentLength };
       }
     }
     distanceFromStart += segmentLength;
@@ -104,6 +122,23 @@ function terrainElevation(tiles, x, z) {
   return Number.isFinite(height) ? height : undefined;
 }
 
+function onRenderedRoad(tiles, x, z, routeMatch) {
+  if (routeMatch && routeMatch.distance < routeMatch.halfWidth + .4) return true;
+  const tileData = tiles?.tileAt?.(x, z)?.carve?.current?.tileData;
+  const ambient = tileData?._btAmbQuery?.(x, z);
+  if (ambient && ambient.edge < .4) return true;
+  // Also cover native ambient roads when the enhanced-road spatial query is absent.
+  if (!tileData?._btAmbQuery) {
+    for (const { points, hw } of tileData?.ambientRoadPolylines ?? []) {
+      if (!Number.isFinite(hw)) continue;
+      for (let i = 1; i < points.length; i++) {
+        if (onPavement(x, z, { a: points[i - 1], b: points[i], halfWidth: hw })) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function placeSigns(elements, anchor, route, driveLeft, report, tiles) {
   const nodes = new Map(
     elements.filter(element => element.type === 'node').map(node => [node.id, node])
@@ -161,12 +196,14 @@ function placeSigns(elements, anchor, route, driveLeft, report, tiles) {
     }
     candidate.routeMetres = Math.round(routePoint.routeMetres);
     candidate.metresFromRoute = Math.round(routePoint.distance);
+    const direction = tags['traffic_signals:direction'] ?? tags['stop:direction'] ?? tags.direction;
+    const rotation = explicitBearing(tags.rotation) ?? explicitBearing(direction);
     const place = (px, pz, bearing, source, road) => {
       const finalPoint = nearestRoutePoint(route, px, pz, SCENERY_DISTANCE);
-      if (!finalPoint || pavement.some(segment => onPavement(px, pz, segment))) return false;
+      if (!finalPoint || onRenderedRoad(tiles, px, pz, finalPoint) || pavement.some(segment => onPavement(px, pz, segment))) return false;
       const label = (type.replaceAll('_', ' ') + (candidate.name ? ` | ${candidate.name}` : '')).slice(0, 100);
       const ground = terrainElevation(tiles, px, pz);
-      const entry = { x: px, z: pz, ...finalPoint, y: ground ?? finalPoint.y, bearing,
+      const entry = { x: px, z: pz, ...finalPoint, y: ground ?? finalPoint.y, bearing: rotation ?? bearing ?? finalPoint.bearing,
         heightSource: ground === undefined ? 'route' : 'terrain',
         appearance: appearance ?? (type === 'bench' ? 'bench' : `guide:${label}`), roadName: road, source };
       placements.push(entry);
@@ -178,29 +215,42 @@ function placeSigns(elements, anchor, route, driveLeft, report, tiles) {
       if (onRoadFeature) {
         candidate.reason = 'Needs placement specific to this feature';
       } else {
-        const direction = Number(tags.direction);
-        const bearing = Number.isFinite(direction) ? direction : 0;
-        if (place(x, z, bearing, node.type === 'node' ? 'mapped' : 'inferred')) continue;
+        if (place(x, z, undefined, node.type === 'node' ? 'mapped' : 'inferred')) continue;
         const blockers = pavement.filter(segment => onPavement(x, z, segment));
         candidate.blockingRoads = [...new Set(blockers.map(road => road.name ?? '(unnamed road)'))];
         if (node.type === 'node' && tags.highway === 'bus_stop' &&
           busStopShoulders(x, z, blockers).some(spot =>
-            place(spot.x, spot.z, bearing, 'inferred', spot.name))) continue;
+            place(spot.x, spot.z, undefined, 'inferred', spot.name))) continue;
         candidate.reason = 'No clear roadside position';
       }
       continue;
     }
-    const direction = tags['traffic_signals:direction'] ?? tags['stop:direction'] ?? tags.direction;
+    const placeSignalOnShoulder = (px, pz, bearing, offset = 0, road) => {
+      const angle = bearing * RAD;
+      const upstreamX = Math.sin(angle), upstreamZ = -Math.cos(angle);
+      const side = driveLeft ? -1 : 1;
+      for (const setback of [0, 3, 6, 9]) {
+        for (const extra of [0, 1, 2, 3.5, 5, 7, 9]) {
+          const lateral = (offset + extra) * side;
+          if (place(px + upstreamX * setback + upstreamZ * lateral,
+            pz + upstreamZ * setback - upstreamX * lateral, bearing, 'inferred', road)) return true;
+        }
+      }
+      return false;
+    };
     const matches = parents.get(node.id);
     if (!matches) {
-      if (!place(x, z, /^\d{1,3}(\.\d+)?$/.test(direction) ? Number(direction) % 360 : 0, 'mapped')) {
+      if (!place(x, z, undefined, 'mapped') &&
+          !(appearance === 'signal' && placeSignalOnShoulder(x, z, rotation ?? routePoint.bearing, 1))) {
         candidate.reason = 'No clear roadside position';
       }
       continue;
     }
     const junction = !direction && (appearance === 'signal' || tags.stop === 'all');
     if (!junction && matches.length !== 1) {
-      candidate.reason = 'Ambiguous approach';
+      if (!(appearance === 'signal' && placeSignalOnShoulder(x, z, rotation ?? routePoint.bearing, 1))) {
+        candidate.reason = 'Ambiguous approach';
+      }
       continue;
     }
 
@@ -208,7 +258,7 @@ function placeSigns(elements, anchor, route, driveLeft, report, tiles) {
     for (const { way, index } of matches) {
       const oneWay = way.tags?.oneway ?? (way.tags?.junction === 'roundabout' ? 'yes' : undefined);
       const steps = direction === 'forward' ? [-1] : direction === 'backward' ? [1] :
-        direction ? [] : oneWay === 'yes' ? [-1] : oneWay === '-1' ? [1] : junction ? [-1, 1] : [];
+        oneWay === 'yes' ? [-1] : oneWay === '-1' ? [1] : junction || rotation !== undefined ? [-1, 1] : [];
       const offset = (osmRoadWidth(way.tags) / 2 + 0.75) * (driveLeft ? -1 : 1);
       const setback = junction ? 8 : 1;
       for (const step of steps) {
@@ -219,8 +269,16 @@ function placeSigns(elements, anchor, route, driveLeft, report, tiles) {
         const length = Math.hypot(east, south);
         if (length < 0.5) continue;
         const nx = east / length, nz = south / length;
-        const bearing = (Math.atan2(nx, -nz) / RAD + 360) % 360;
+        const bearing = approachBearing(-nx, -nz);
+        if (rotation !== undefined && direction !== 'forward' && direction !== 'backward' &&
+            Math.abs((bearing - rotation + 540) % 360 - 180) > 90) continue;
         if (bearings.some(other => Math.abs((bearing - other + 540) % 360 - 180) < 15)) continue;
+        if (appearance === 'signal') {
+          const distance = Math.min(setback, length);
+          if (placeSignalOnShoulder(x + nx * distance, z + nz * distance,
+            bearing, Math.abs(offset), way.tags?.name)) bearings.push(bearing);
+          continue;
+        }
         for (const shift of [0, 3, 6, 9]) {
           const distance = Math.min(setback + shift, length);
           if (!place(x + nz * offset + nx * distance, z - nx * offset + nz * distance,
@@ -230,7 +288,10 @@ function placeSigns(elements, anchor, route, driveLeft, report, tiles) {
         }
       }
     }
-    if (!candidate.placements) candidate.reason = 'No clear shoulder or mapped approach direction';
+    if (!candidate.placements &&
+        !(appearance === 'signal' && placeSignalOnShoulder(x, z, rotation ?? routePoint.bearing, 1))) {
+      candidate.reason = 'No clear shoulder or mapped approach direction';
+    }
   }
   return placements;
 }
@@ -619,7 +680,7 @@ function findClearShoulder({ points, startMetres, endMetres, offset }, pavement,
       const z = point.z + point.dx * sideways;
       if (existing.some(sign => Math.hypot(sign.x - x, sign.z - z) < 2)) continue;
       if (pavement.some(road => onPavement(x, z, road))) continue;
-      const bearing = (Math.atan2(-point.dx, point.dz) / RAD + 360) % 360;
+      const bearing = approachBearing(point.dx, point.dz);
       return { x, z, ...routePoint, bearing };
     }
   }
@@ -700,8 +761,10 @@ function resetRoute() {
   credit.hidden = true;
 }
 
-function publishSigns(signs, position) {
+function publishSigns(signs, position, tiles = window.btApp?.tiles) {
   placements = signs
+    .filter(sign => !onRenderedRoad(tiles, sign.x, sign.z,
+      nearestRoutePoint(routePoints, sign.x, sign.z)))
     .sort((a, b) => Math.hypot(a.x - position.x, a.z - position.z) -
       Math.hypot(b.x - position.x, b.z - position.z))
     .slice(0, 64);
