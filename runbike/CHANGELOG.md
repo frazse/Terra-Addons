@@ -1,3 +1,8 @@
+## 0.2.2
+- Add subtle inward lean through the free runner’s torso, arms, and pelvis in road bends, with a shorter inside stride and a longer outside stride.
+- Turn the runner’s head into corners and widen the lateral hand swing during running and sprinting.
+- Cornering references from the Carnegie Mellon University Graphics Lab Motion Capture Database, trials 16_48 and 16_49.
+
 ## 0.2.1
 - Keep the free runner leaning forward through each stride and compensate for changes in road grade.
 - Turn the shoulders with the forward-swinging arm during walking, running, and sprinting.

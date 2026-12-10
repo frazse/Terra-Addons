@@ -1,4 +1,4 @@
-/* RunBike v0.2.1
+/* RunBike v0.2.2
  * Replaces Biketerra's default bike + seated cycling pose with a 3D Lopifit-style
  * treadmill bike and an animated standing/walking/running rider when Control mode
  * is set to "HR to Power" (or when activationMode is "always").
@@ -802,6 +802,9 @@
   const FOOT_ANKLE_H = 0.105;
   const SPRINT_START_SPEED = 32 / 3.6;
   const SPRINT_FULL_SPEED = 40 / 3.6;
+  // CMU 16_48 and 16_49 lean about 9–11 degrees through the active veer.
+  // Keep the visual lean smaller on Terra's faster road curves.
+  const RUNNER_MAX_CORNER_LEAN = Math.PI / 30;
   const FOOT_HEEL_Z = 0.058;
   const FOOT_TOE_Z = -0.178;
   const FLIZ_FRONT_OFFSET = -0.145;
@@ -839,6 +842,7 @@
         idleBlend: 1,
         runBlend: 0,
         sprintBlend: 0,
+        runnerCornerLean: 0,
         strideScale: 1,
         speedLean: 0,
         strideHz: 0,
@@ -1215,15 +1219,16 @@
     };
   }
 
-  function runnerArmDirections([swing, bend, splay], side) {
+  function runnerArmDirections([swing, bend, splay], side, arc, cornerRoll) {
     const foreAngle = swing - bend;
     const forward = 1 - smoothstep(-0.25, 0.55, swing);
-    const lateral = Math.sin(splay) + 0.035 * (1 - forward);
-    const foreSplay = lerp(0.055, -0.115, forward);
-    return [
+    const lateral = Math.sin(splay) + 0.018 * arc + (0.035 + 0.025 * arc) * (1 - forward);
+    const foreSplay = lerp(0.055 + 0.025 * arc, -0.115 - 0.042 * arc, forward);
+    const directions = [
       vNorm([side * lateral, -Math.cos(swing), Math.sin(swing)]),
       vNorm([side * foreSplay, -Math.cos(foreAngle), Math.sin(foreAngle)]),
     ];
+    return cornerRoll ? directions.map((direction) => m3MulVec(cornerRoll, direction)) : directions;
   }
 
   /* ── 4b. Real Biketerra 30-Bone Rider Skeleton Standing/Running Solver ───── */
@@ -1435,6 +1440,7 @@
     const slope = Math.asin(clamp(-basis.by, -0.32, 0.32));
     const pitch = lerp(0, lerp(-0.10, -clip.lean * 0.78 - 0.045 * speedLean, run), moving) - slope * 0.35;
     const hipYaw = lerp(walk.pelvisYaw * 0.44, clip.pelvisYaw * 0.55, run) * moving;
+    const armArc = run * lerp(1, 1.4, sprint);
     const armAngles = clip.arms.map(([swing, bend, splay], i) => {
       const [walkSwing, walkBend, walkSplay] = walk.arms[i];
       return [
@@ -1446,10 +1452,15 @@
     // Drive shoulder turn from the retargeted swing. The captured chest can
     // lead in the wrong direction after the arms have been repositioned.
     const [leftSwing, rightSwing] = armAngles.map((angles, i) => {
-      const [upper, fore] = runnerArmDirections(angles, i === 0 ? -1 : 1);
+      const [upper, fore] = runnerArmDirections(angles, i === 0 ? -1 : 1, armArc);
       return upper[2] + fore[2] * 0.9;
     });
     const chestYaw = (leftSwing - rightSwing) * lerp(0.075, 0.105, run);
+    const cornerLean = (st.runnerCornerLean || 0) * moving * lerp(0.5, 1, run);
+    const cornerRoll = cornerLean ? m3RotZ(cornerLean) : null;
+    const inward = -Math.sin(cornerLean);
+    const cornerFootOffset = inward * 0.11 * sc;
+    const cornerStanceWidth = Math.abs(inward) * 0.10 * sc;
     const rock = lerp(walk.rock, clip.rock - 0.041, run) * 0.38 * moving;
     // Keep the ribcage leaning forward through the stride and counter the
     // road-aligned basis as the road pitches. The pelvis still follows the gait.
@@ -1457,14 +1468,17 @@
     const upperPitch = lerp(-walk.lean * 0.65, runningPitch, run) * moving -
       slope * lerp(0.35, 0.94, run * moving);
     const headPitch = lerp(walk.head, clip.head + 0.194, run) * -0.35 * moving;
-    const R0 = m3Mul(m3RotY(hipYaw), m3RotX(pitch * 0.66));
-    const R1 = m3Mul(m3RotY(hipYaw * 0.35), m3RotX(upperPitch * 0.80));
-    const R2 = m3Mul(m3RotY(chestYaw * 0.48), m3RotX(upperPitch * 0.96));
-    const R3 = m3Mul(m3RotY(chestYaw), m3Mul(m3RotZ(rock), m3RotX(upperPitch)));
-    const R4 = m3RotX(upperPitch * 0.35 + headPitch * 0.55);
-    const R5 = m3RotX(headPitch - Math.PI / 36);
+    const R0 = m3Mul(m3RotZ(cornerLean * 0.72), m3Mul(m3RotY(hipYaw), m3RotX(pitch * 0.66)));
+    const R1 = m3Mul(m3RotZ(cornerLean * 0.82), m3Mul(m3RotY(hipYaw * 0.35), m3RotX(upperPitch * 0.80)));
+    const R2 = m3Mul(m3RotZ(cornerLean), m3Mul(m3RotY(chestYaw * 0.48), m3RotX(upperPitch * 0.96)));
+    const R3 = m3Mul(m3RotZ(cornerLean), m3Mul(m3RotY(chestYaw), m3Mul(m3RotZ(rock), m3RotX(upperPitch))));
+    const R4 = m3Mul(m3RotZ(cornerLean * 0.65), m3RotX(upperPitch * 0.35 + headPitch * 0.55));
+    const R5 = m3Mul(m3RotY(cornerLean * 1.10),
+      m3Mul(m3RotZ(cornerLean * 0.4), m3RotX(headPitch - Math.PI / 36)));
+    // Shift the pelvis inward over the support line. The sole heights stay
+    // road-aligned and leg IK resolves the change in hip and foot placement.
     const hip = [
-      0,
+      inward * 0.37 * sc,
       lerp(0.890, lerp(walk.hip, clip.hip, run), moving) * sc,
       HIP_Z_BASE - 0.018 * speedLean * sc * moving,
     ];
@@ -1480,8 +1494,10 @@
       legHips.push(hip.map((value, axis) => value + hipOffset[axis] * sc));
       const [upper, knee, shoe, capturedLift] = clip.legs[i];
       const [walkUpper, walkKnee, walkShoe, walkLift] = walk.legs[i];
+      // The outside foot covers a slightly longer arc around the bend.
+      const turnStride = stride * (1 - side * inward * lerp(0.35, 0.68, run));
       const footZ = (thighAngle, kneeAngle) => hip[2] + sc * (
-        hipOffset[2] - stride * (thigh * Math.sin(thighAngle) + shin * Math.sin(thighAngle - kneeAngle))
+        hipOffset[2] - turnStride * (thigh * Math.sin(thighAngle) + shin * Math.sin(thighAngle - kneeAngle))
       );
       const footPitch = lerp(0, lerp(walkShoe, shoe, run), moving);
       const floor = (FOOT_ANKLE_H + soleLiftForPitch(footPitch)) * sc;
@@ -1494,7 +1510,7 @@
       const step = Math.max(0, walkLift) * smoothstep(0.56, 0.65, walkPhase) *
         (1 - smoothstep(0.92, 1, walkPhase));
       footTargets.push([
-        side * lerp(0.106, 0.092, moving) * sc,
+        side * (lerp(0.106, 0.092, moving) * sc + cornerStanceWidth) + cornerFootOffset,
         floor + lerp(step, flight, run) * sc * moving,
         lerp(hip[2] - side * 0.012 * sc, lerp(footZ(walkUpper, walkKnee), footZ(upper, knee), run), moving),
       ]);
@@ -1520,7 +1536,7 @@
       return solveTwoBoneIK(x, y, z, ...foot, thigh * sc, shin * sc, 0, z - foot[2], dy);
     });
     return { style: 'runner', hipTarget: hip, R0, R1, R2, R3, R4, R5, footTargets, footPitches,
-      legHips, knees, armAngles, gripTargets: null, gripSegs: null };
+      legHips, knees, armAngles, armArc, cornerLean, cornerRoll, gripTargets: null, gripSegs: null };
   }
 
   function computeRunnerPose(sc, st, lean, steerPt) {
@@ -1848,11 +1864,12 @@
       const handLen = vLen(vSub(BONE_BIND_RB[ar.haI], BONE_BIND_RB[ar.fiI])) * sc;
       let pWrist, gripDir, dorsalPose, poleX, poleY, poleZ, swingElbow;
       if (!pose.gripSegs) {
-        const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ar.idx], ar.side);
+        const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ar.idx], ar.side, pose.armArc, pose.cornerRoll);
         swingElbow = pUp.map((value, axis) => value + uUpper[axis] * ar.lUp);
         pWrist = swingElbow.map((value, axis) => value + uFore[axis] * ar.lFo);
         gripDir = uFore;
-        const rawD = [ar.side, 0.42, 0];
+        const dorsal = [ar.side, 0.42, 0];
+        const rawD = pose.cornerRoll ? m3MulVec(pose.cornerRoll, dorsal) : dorsal;
         const ddg = vDot(rawD, gripDir);
         dorsalPose = vNorm([rawD[0] - gripDir[0] * ddg, rawD[1] - gripDir[1] * ddg, rawD[2] - gripDir[2] * ddg]);
       } else {
@@ -2024,6 +2041,22 @@
     return vNorm(previous.map((value, i) => lerp(value, forward[i], weight)));
   }
 
+  function updateRunnerCornerLean(st, previous, forward, speed, dt) {
+    if (dt <= 0) return;
+    let target = 0;
+    if (previous && speed > 0.8) {
+      // Positive yaw means a left turn; positive roll tips the torso left.
+      const turn = Math.atan2(previous[2] * forward[0] - previous[0] * forward[2],
+        previous[0] * forward[0] + previous[2] * forward[2]);
+      if (Math.abs(turn) < 0.30) {
+        const lateralAccel = speed * turn / dt;
+        const bend = Math.sign(lateralAccel) * Math.max(0, Math.abs(lateralAccel) - 0.12);
+        target = clamp(bend * 0.045, -RUNNER_MAX_CORNER_LEAN, RUNNER_MAX_CORNER_LEAN);
+      }
+    }
+    st.runnerCornerLean = lerp(st.runnerCornerLean || 0, target, 1 - Math.exp(-dt / 0.22));
+  }
+
   function buildRunbikeAndRunnerMesh(rider, st, ox, oz, useRealAvatar) {
     const sim = rider.sim;
     const mid = sim.midPosition || sim.position;
@@ -2057,13 +2090,17 @@
     const isHalfbike = style === 'halfbike';
     const isGlide = style === 'glidecycle';
     const dt = anim.lastDt > 0 ? anim.lastDt : (1 / 60);
+    const spd = Math.max(0, Number.isFinite(sim.speed) ? sim.speed : 0);
     if (isRunnerOnly) {
       // The bike's front and rear sample points can change heading or pitch
       // abruptly on a bend. Smooth the runner's facing before building its basis.
-      st.runnerForward = smoothRunnerForward(st.runnerForward, [fx, fy, fz], dt);
+      const previous = st.runnerForward;
+      st.runnerForward = smoothRunnerForward(previous, [fx, fy, fz], dt);
+      updateRunnerCornerLean(st, previous, st.runnerForward, spd, dt);
       [fx, fy, fz] = st.runnerForward;
     } else {
       st.runnerForward = null;
+      st.runnerCornerLean = 0;
     }
 
     let rx = -fz, ry = 0, rz = fx;
@@ -2085,7 +2122,6 @@
     }
 
     const curHdg = Math.atan2(-fz, fx);
-    const spd = Math.max(0, Number.isFinite(sim.speed) ? sim.speed : 0);
     if (Math.abs(rawSteer) < 1e-4 && st.lastHeading !== null && spd > 0.4 && dt > 1e-4) {
       let dh = curHdg - st.lastHeading;
       if (dh > Math.PI) dh -= Math.PI * 2;
@@ -2690,14 +2726,16 @@
     const midTorsoZ = hz0 - 0.25 * sc * sinT;
     const shY = hy0 + torsoLen * cosT;
     const shZ = hz0 - torsoLen * sinT;
+    const shX = isRunnerOnly ? hx0 - torsoLen * Math.sin(pose.cornerLean) : 0;
+    const midTorsoX = (hx0 + shX) * 0.5;
 
-    addLimb(hx0, hy0 + 0.03, hz0, hx0 * 0.5, midTorsoY, midTorsoZ, 0.130 * sc, 0.142 * sc, 10, cJersey, 0.10);
-    addLimb(hx0 * 0.5, midTorsoY, midTorsoZ, 0, shY, shZ, 0.142 * sc, 0.155 * sc, 10, cJersey, 0.10);
-    addEllipsoid(0, shY - 0.02, shZ, 0.185 * sc, 0.082 * sc, 0.100 * sc, 6, 10, cJersey, 0.10, -Math.asin(clamp(sinT, -1, 1)));
+    addLimb(hx0, hy0 + 0.03, hz0, midTorsoX, midTorsoY, midTorsoZ, 0.130 * sc, 0.142 * sc, 10, cJersey, 0.10);
+    addLimb(midTorsoX, midTorsoY, midTorsoZ, shX, shY, shZ, 0.142 * sc, 0.155 * sc, 10, cJersey, 0.10);
+    addEllipsoid(shX, shY - 0.02, shZ, 0.185 * sc, 0.082 * sc, 0.100 * sc, 6, 10, cJersey, 0.10, -Math.asin(clamp(sinT, -1, 1)));
 
     const neckY = shY + 0.07 * sc;
     const neckZ = shZ - 0.02 * sinT;
-    addLimb(0, shY + 0.01, shZ, 0, neckY + 0.05 * sc, neckZ, 0.050 * sc, 0.046 * sc, 8, cSkin, 0.12);
+    addLimb(shX, shY + 0.01, shZ, shX, neckY + 0.05 * sc, neckZ, 0.050 * sc, 0.046 * sc, 8, cSkin, 0.12);
 
     const headY = neckY + 0.12 * sc;
     const headZ = neckZ - 0.015 * sc;
@@ -2705,9 +2743,9 @@
     const headPitch = Math.atan2(headRotation[1][2], headRotation[1][1]);
     const headPoint = (x, y, z) => {
       const offset = m3MulVec(headRotation, [x, y, z]);
-      return [offset[0] * sc, headY + offset[1] * sc, headZ + offset[2] * sc];
+      return [shX + offset[0] * sc, headY + offset[1] * sc, headZ + offset[2] * sc];
     };
-    addEllipsoid(0, headY, headZ, 0.086 * sc, 0.100 * sc, 0.094 * sc, 6, 10, cSkin, 0.12, headPitch);
+    addEllipsoid(shX, headY, headZ, 0.086 * sc, 0.100 * sc, 0.094 * sc, 6, 10, cSkin, 0.12, headPitch);
     addEllipsoid(...headPoint(0, 0.042, 0.016), 0.100 * sc, 0.080 * sc, 0.128 * sc, 6, 10, cHelmet, 0.45, headPitch - 0.08);
     addBoxBeam(...headPoint(0, 0.115, -0.07), ...headPoint(0, 0.105, 0.11), 0.018 * sc, 0.012 * sc, cHelAcc, 0.5);
     addBoxBeam(...headPoint(-0.072, 0.012, -0.086), ...headPoint(0.072, 0.012, -0.086), 0.015 * sc, 0.019 * sc, cVisor, 0.85);
@@ -2767,12 +2805,13 @@
     for (let ai = 0; ai < 2; ai++) {
       const sd = ai === 0 ? -1 : 1;
       const offset = [sd * 0.175 * sc, 0, 0];
-      const [sx, rise, depth] = isRunnerOnly ? m3MulVec(pose.R3, offset) : offset;
+      const [sideOffset, rise, depth] = isRunnerOnly ? m3MulVec(pose.R3, offset) : offset;
+      const sx = shX + sideOffset;
       const sy = shY - 0.02 * sc + rise;
       const sz = shZ + depth;
       let handPos, elbow;
       if (!pose.gripTargets) {
-        const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ai], sd);
+        const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ai], sd, pose.armArc, pose.cornerRoll);
         elbow = [sx, sy, sz].map((value, axis) => value + uUpper[axis] * upperArmLen);
         handPos = elbow.map((value, axis) => value + uFore[axis] * forearmLen);
       } else {
