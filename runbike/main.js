@@ -1,4 +1,4 @@
-/* RunBike v0.2.3
+/* RunBike v0.2.4
  * Replaces Biketerra's default bike + seated cycling pose with a 3D Lopifit-style
  * treadmill bike and an animated standing/walking/running rider when Control mode
  * is set to "HR to Power" (or when activationMode is "always").
@@ -843,6 +843,7 @@
         runBlend: 0,
         sprintBlend: 0,
         runnerCornerLean: 0,
+        runnerTightness: 0,
         strideScale: 1,
         speedLean: 0,
         strideHz: 0,
@@ -954,6 +955,7 @@
         if (style === 'runner') {
           const runningHz = lerp(1.33, 1.64, smoothstep(2.1, 6, speed));
           strideHz = lerp(strideHz, lerp(runningHz, 1.84, st.sprintBlend), st.runBlend);
+          strideHz *= 1 + (st.runnerTightness || 0) * lerp(0.045, 0.12, st.runBlend);
         }
       }
     }
@@ -1224,9 +1226,9 @@
     const forward = 1 - smoothstep(-0.25, 0.55, swing);
     // The lower walking hands pass the thighs. Give them more room before
     // blending into the higher, inward sweep of the running arm swing.
-    const lateral = Math.sin(splay) + 0.018 * arc + (0.035 + 0.025 * arc) * (1 - forward) + 0.065 * walking;
+    const lateral = Math.sin(splay) + 0.018 * arc + (0.035 + 0.025 * arc) * (1 - forward) + 0.11 * walking;
     const runForeSplay = lerp(0.055 + 0.025 * arc, -0.115 - 0.042 * arc, forward);
-    const foreSplay = lerp(runForeSplay, 0.095, walking);
+    const foreSplay = lerp(runForeSplay, 0.15, walking);
     const directions = [
       vNorm([side * lateral, -Math.cos(swing), Math.sin(swing)]),
       vNorm([side * foreSplay, -Math.cos(foreAngle), Math.sin(foreAngle)]),
@@ -1436,7 +1438,8 @@
     const run = st.runBlend;
     const moving = st.activeBlend * (1 - st.idleBlend);
     const speedLean = st.speedLean || 0;
-    const stride = st.strideScale || 1;
+    const tightness = (st.runnerTightness || 0) * moving;
+    const stride = (st.strideScale || 1) * (1 - tightness * lerp(0.06, 0.16, run));
     const sprint = st.sprintBlend || 0;
     const clip = sampleRunnerCapture(phase, false, sprint);
     const walk = run < 1 ? sampleRunnerCapture(phase, true) : clip;
@@ -1464,7 +1467,7 @@
     const cornerRoll = cornerLean ? m3RotZ(cornerLean) : null;
     const inward = -Math.sin(cornerLean);
     const cornerFootOffset = inward * 0.11 * sc;
-    const cornerStanceWidth = Math.abs(inward) * 0.10 * sc;
+    const cornerStanceWidth = (Math.abs(inward) * 0.10 + 0.012 * tightness) * sc;
     const stepWidth = lerp(0.12, lerp(0.08, 0.05, sprint), run);
     const halfStance = lerp(0.106, stepWidth * 0.5, moving) * sc + cornerStanceWidth;
     const rock = lerp(walk.rock, clip.rock - 0.041, run) * 0.38 * moving;
@@ -1884,11 +1887,6 @@
         const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ar.idx], ar.side, pose.armArc, pose.walkingArmClearance, pose.cornerRoll);
         swingElbow = pUp.map((value, axis) => value + uUpper[axis] * ar.lUp);
         pWrist = swingElbow.map((value, axis) => value + uFore[axis] * ar.lFo);
-        gripDir = uFore;
-        const dorsal = [ar.side, 0.42, 0];
-        const rawD = pose.cornerRoll ? m3MulVec(pose.cornerRoll, dorsal) : dorsal;
-        const ddg = vDot(rawD, gripDir);
-        dorsalPose = vNorm([rawD[0] - gripDir[0] * ddg, rawD[1] - gripDir[1] * ddg, rawD[2] - gripDir[2] * ddg]);
       } else {
         const gStart = pose.gripSegs[ar.idx][0];
         const gEnd = pose.gripSegs[ar.idx][1];
@@ -1988,49 +1986,68 @@
         vSub(pWrist, pElbow), bendPose
       );
       const pWristActual = stepJoint(pElbow, rFo0, ar.foI, ar.haI);
-      // In Biketerra's cycling-hoods bind pose, [ar.side, 0, 0] is dorsal (back of hand) and [0, 1, 0] is thumb edge
-      const rHand = alignFrame(
-        vSub(BONE_BIND_RB[ar.fiI], BONE_BIND_RB[ar.haI]), [ar.side, 0, 0],
-        gripDir, dorsalPose
-      );
-
+      const handAxisBind = vSub(BONE_BIND_RB[ar.fiI], BONE_BIND_RB[ar.haI]);
       const axF = vNorm(vSub(pWristActual, pElbow));
       const axU = vNorm(vSub(pElbow, pUp));
-      const perp = (v) => { const d = vDot(v, axF); return [v[0] - axF[0] * d, v[1] - axF[1] * d, v[2] - axF[2] * d]; };
-      const uF = perp(m3MulVec(rFo0, [ar.side, 0, 0]));
-      const uH = perp(m3MulVec(rHand, [ar.side, 0, 0]));
-      let twist = 0;
-      if (vLen(uF) > 1e-4 && vLen(uH) > 1e-4) {
-        twist = Math.atan2(vDot(axF, vCross(uF, uH)), vDot(uF, uH));
+      const perp = (v) => {
+        const d = vDot(v, axF);
+        return [v[0] - axF[0] * d, v[1] - axF[1] * d, v[2] - axF[2] * d];
+      };
+      let rHand, rollAxisBind, rollFrom;
+      if (pose.gripSegs) {
+        // Use the dorsal direction for the precise handlebar grip.
+        rollAxisBind = [ar.side, 0, 0];
+        rHand = alignFrame(handAxisBind, rollAxisBind, gripDir, dorsalPose);
+        rollFrom = rFo0;
+      } else {
+        // The modeled thumb is offset from the old dorsal axis. Align using
+        // the actual thumb edge: forward beside the thigh, up at arm drive.
+        rollAxisBind = vSub(BONE_BIND_RB[ar.thI], BONE_BIND_RB[ar.haI]);
+        const acrossBody = pose.cornerRoll ? m3MulVec(pose.cornerRoll, [1, 0, 0]) : [1, 0, 0];
+        const thumbSide = vCross(acrossBody, axF);
+        rHand = alignFrame(handAxisBind, rollAxisBind, axF, thumbSide);
+        rollFrom = m3Mul(m3Swing(m3MulVec(rFo0, handAxisBind), axF, 1), rFo0);
       }
-      const rFo = m3Mul(m3RotAxis(axF, twist * FOREARM_TWIST_SHARE), rFo0);
+      const uF = perp(m3MulVec(rollFrom, rollAxisBind));
+      const uH = perp(m3MulVec(rHand, rollAxisBind));
+      const twist = Math.atan2(vDot(axF, vCross(uF, uH)), vDot(uF, uH));
+      const forearmRoll = twist * (pose.gripSegs ? FOREARM_TWIST_SHARE : 1);
+      const rFo = m3Mul(m3RotAxis(axF, forearmRoll), rFo0);
       const nPlane = vNorm(vCross(axU, bendPose));
       const inPlane = vNorm(vCross(nPlane, axU));
       const rUp = m3Mul(m3AnisoScale(inPlane, 1.08, nPlane, 1.02), rUp0);
 
-      // Walk with loose fingers, then curl the middle and distal joints into
-      // a relaxed fist as the arms rise into the running swing.
+      // Keep the free hand open with a gentle curve through all the joints.
       const relaxed = pose.walkingArmClearance ?? 0;
-      const fC1 = pose.gripSegs ? 0.55 : lerp(0.68, 0.36, relaxed);
-      const fC2 = pose.gripSegs ? 1.25 : lerp(1.48, 0.83, relaxed);
-      const fC3 = pose.gripSegs ? 1.90 : lerp(2.10, 1.15, relaxed);
+      const fC1 = pose.gripSegs ? 0.55 : lerp(0.27, 0.18, relaxed);
+      const fC2 = pose.gripSegs ? 1.25 : lerp(0.48, 0.32, relaxed);
+      const fC3 = pose.gripSegs ? 1.90 : lerp(0.63, 0.43, relaxed);
+      const curlAxis = vNorm(vCross(handAxisBind, [-ar.side, 0, 0]));
+      const curl = (angle) => pose.gripSegs ? m3RotY(ar.side * angle) : m3RotAxis(curlAxis, angle);
       const pFing = stepJoint(pWristActual, rHand, ar.haI, ar.fiI);
-      const rFing = m3Mul(rHand, m3RotY(ar.side * fC1));
+      const rFing = m3Mul(rHand, curl(fC1));
       const pFingMid = stepJoint(pFing, rFing, ar.fiI, ar.fmI);
-      const rFingMid = m3Mul(rHand, m3RotY(ar.side * fC2));
+      const rFingMid = m3Mul(rHand, curl(fC2));
       const pFingTip = stepJoint(pFingMid, rFingMid, ar.fmI, ar.ftI);
-      const rFingTip = m3Mul(rHand, m3RotY(ar.side * fC3));
+      const rFingTip = m3Mul(rHand, curl(fC3));
 
-      // Curl thumb opposing fingers (grip bar, or tucked softly beside index in free run)
-      // Note: X-axis reflection across L/R keeps m3RotX sign invariant, while m3RotZ flips by ar.side
       const pThumb = stepJoint(pWristActual, rHand, ar.haI, ar.thI);
-      const rThumb = m3Mul(rHand, pose.gripSegs
-        ? m3Mul(m3RotX(-0.74), m3RotZ(ar.side * 0.96))
-        : m3Mul(m3RotX(lerp(-0.69, -0.44, relaxed)), m3RotZ(ar.side * lerp(0.86, 0.54, relaxed))));
+      let thumbRotation, thumbTipRotation;
+      if (pose.gripSegs) {
+        thumbRotation = m3Mul(m3RotX(-0.74), m3RotZ(ar.side * 0.96));
+        thumbTipRotation = m3Mul(m3RotX(-1.26), m3RotZ(ar.side * 1.68));
+      } else {
+        // Rest the thumb along the index edge of the palm without closing
+        // it across the fingers as a grip would.
+        const fingerBase = vSub(BONE_BIND_RB[ar.fiI], BONE_BIND_RB[ar.thI]);
+        const thumbAxis = vSub(BONE_BIND_RB[ar.ttI], BONE_BIND_RB[ar.thI]);
+        const thumbGoal = [fingerBase[0] + ar.side * 0.008, fingerBase[1] + 0.025, fingerBase[2]];
+        thumbRotation = m3Swing(thumbAxis, thumbGoal, 0.66);
+        thumbTipRotation = m3Mul(curl(0.08), thumbRotation);
+      }
+      const rThumb = m3Mul(rHand, thumbRotation);
       const pThumbTip = stepJoint(pThumb, rThumb, ar.thI, ar.ttI);
-      const rThumbTip = m3Mul(rHand, pose.gripSegs
-        ? m3Mul(m3RotX(-1.26), m3RotZ(ar.side * 1.68))
-        : m3Mul(m3RotX(lerp(-1.07, -0.73, relaxed)), m3RotZ(ar.side * lerp(1.34, 0.96, relaxed))));
+      const rThumbTip = m3Mul(rHand, thumbTipRotation);
 
       const swingQ = m3Swing(
         m3MulVec(pose.R3, vSub(BONE_BIND_RB[ar.foI], BONE_BIND_RB[ar.upI])),
@@ -2054,26 +2071,41 @@
     }
   }
 
+  function runnerHeadingDelta(previous, forward) {
+    return Math.atan2(previous[2] * forward[0] - previous[0] * forward[2],
+      previous[0] * forward[0] + previous[2] * forward[2]);
+  }
+
   function smoothRunnerForward(previous, forward, dt) {
     if (!previous || vDot(previous, forward) <= 0) return forward;
-    const weight = 1 - Math.exp(-dt / 0.13);
-    return vNorm(previous.map((value, i) => lerp(value, forward[i], weight)));
+    const turn = Math.abs(runnerHeadingDelta(previous, forward));
+    // Keep pitch filtering on hills. Catch up faster in yaw when the road
+    // turns sharply so the feet do not appear to run across the path.
+    const yawTime = lerp(0.13, 0.047, smoothstep(0.035, 0.19, turn));
+    const yawWeight = 1 - Math.exp(-dt / yawTime);
+    const pitchWeight = 1 - Math.exp(-dt / 0.13);
+    return vNorm(previous.map((value, i) => lerp(value, forward[i], i === 1 ? pitchWeight : yawWeight)));
   }
 
   function updateRunnerCornerLean(st, previous, forward, speed, dt) {
     if (dt <= 0) return;
-    let target = 0;
+    let targetLean = 0, targetTightness = 0;
     if (previous && speed > 0.8) {
       // Positive yaw means a left turn; positive roll tips the torso left.
-      const turn = Math.atan2(previous[2] * forward[0] - previous[0] * forward[2],
-        previous[0] * forward[0] + previous[2] * forward[2]);
+      const turn = runnerHeadingDelta(previous, forward);
       if (Math.abs(turn) < 0.30) {
-        const lateralAccel = speed * turn / dt;
+        const yawRate = turn / dt;
+        const lateralAccel = speed * yawRate;
         const bend = Math.sign(lateralAccel) * Math.max(0, Math.abs(lateralAccel) - 0.12);
-        target = clamp(bend * 0.045, -RUNNER_MAX_CORNER_LEAN, RUNNER_MAX_CORNER_LEAN);
+        targetLean = clamp(bend * 0.045, -RUNNER_MAX_CORNER_LEAN, RUNNER_MAX_CORNER_LEAN);
+        // Use curvature rather than speed alone to distinguish a hairpin from
+        // a gentle high-speed bend. The latter can lean without quick steps.
+        targetTightness = smoothstep(0.022, 0.11, Math.abs(yawRate) / Math.max(speed, 2));
       }
     }
-    st.runnerCornerLean = lerp(st.runnerCornerLean || 0, target, 1 - Math.exp(-dt / 0.22));
+    const weight = 1 - Math.exp(-dt / 0.22);
+    st.runnerCornerLean = lerp(st.runnerCornerLean || 0, targetLean, weight);
+    st.runnerTightness = lerp(st.runnerTightness || 0, targetTightness, weight);
   }
 
   function buildRunbikeAndRunnerMesh(rider, st, ox, oz, useRealAvatar) {
@@ -2120,6 +2152,7 @@
     } else {
       st.runnerForward = null;
       st.runnerCornerLean = 0;
+      st.runnerTightness = 0;
     }
 
     let rx = -fz, ry = 0, rz = fx;

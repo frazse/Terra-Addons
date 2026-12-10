@@ -1,3 +1,7 @@
+## 0.2.4
+- Keep the free runner’s hands open with gently curved fingers, palms facing each other, and wrists aligned with the forearms.
+- Respond faster to sharp bends and use shorter, quicker, slightly wider steps through tight turns.
+
 ## 0.2.3
 - Narrow the free runner’s ankle spacing at landing to about 12 cm walking, 8 cm running, and 5 cm sprinting at standard avatar scale. Give the swing foot more room as the shoes pass.
 - Move the hands clear of the thighs during walking. Use looser fingers while walking and a relaxed fist with a tucked thumb during running and sprinting.
