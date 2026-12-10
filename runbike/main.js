@@ -1,4 +1,4 @@
-/* RunBike v0.2.0
+/* RunBike v0.2.1
  * Replaces Biketerra's default bike + seated cycling pose with a 3D Lopifit-style
  * treadmill bike and an animated standing/walking/running rider when Control mode
  * is set to "HR to Power" (or when activationMode is "always").
@@ -1435,9 +1435,27 @@
     const slope = Math.asin(clamp(-basis.by, -0.32, 0.32));
     const pitch = lerp(0, lerp(-0.10, -clip.lean * 0.78 - 0.045 * speedLean, run), moving) - slope * 0.35;
     const hipYaw = lerp(walk.pelvisYaw * 0.44, clip.pelvisYaw * 0.55, run) * moving;
-    const chestYaw = lerp(walk.chestYaw * 0.45, (clip.chestYaw + 0.127) * 0.58, run) * moving;
+    const armAngles = clip.arms.map(([swing, bend, splay], i) => {
+      const [walkSwing, walkBend, walkSplay] = walk.arms[i];
+      return [
+        lerp(walkSwing, swing, run) * moving,
+        lerp(0.30, lerp(walkBend, bend, run), moving),
+        lerp(0.16, lerp(walkSplay, splay, run), moving),
+      ];
+    });
+    // Drive shoulder turn from the retargeted swing. The captured chest can
+    // lead in the wrong direction after the arms have been repositioned.
+    const [leftSwing, rightSwing] = armAngles.map((angles, i) => {
+      const [upper, fore] = runnerArmDirections(angles, i === 0 ? -1 : 1);
+      return upper[2] + fore[2] * 0.9;
+    });
+    const chestYaw = (leftSwing - rightSwing) * lerp(0.075, 0.105, run);
     const rock = lerp(walk.rock, clip.rock - 0.041, run) * 0.38 * moving;
-    const upperPitch = lerp(-walk.lean * 0.65, -0.245 - clip.lean * 0.41 - 0.025 * speedLean - 0.035 * sprint, run) * moving - slope * 0.35;
+    // Keep the ribcage leaning forward through the stride and counter the
+    // road-aligned basis as the road pitches. The pelvis still follows the gait.
+    const runningPitch = -0.30 - 0.06 * clip.lean - 0.025 * speedLean - 0.07 * sprint;
+    const upperPitch = lerp(-walk.lean * 0.65, runningPitch, run) * moving -
+      slope * lerp(0.35, 0.94, run * moving);
     const headPitch = lerp(walk.head, clip.head + 0.194, run) * -0.35 * moving;
     const R0 = m3Mul(m3RotY(hipYaw), m3RotX(pitch * 0.66));
     const R1 = m3Mul(m3RotY(hipYaw * 0.35), m3RotX(upperPitch * 0.80));
@@ -1454,7 +1472,6 @@
     const footPitches = [];
     const footTargets = [];
     const legHips = [];
-    const armAngles = [];
     const legRig = [[16, LEG_THIGH_L, LEG_SHIN_L], [19, LEG_THIGH_R, LEG_SHIN_R]];
     for (let i = 0; i < 2; i++) {
       const side = i === 0 ? -1 : 1;
@@ -1482,14 +1499,6 @@
         lerp(hip[2] - side * 0.012 * sc, lerp(footZ(walkUpper, walkKnee), footZ(upper, knee), run), moving),
       ]);
       footPitches.push(footPitch);
-
-      const [swing, bend, splay] = clip.arms[i];
-      const [walkSwing, walkBend, walkSplay] = walk.arms[i];
-      armAngles.push([
-        lerp(walkSwing, swing, run) * moving,
-        lerp(0.30, lerp(walkBend, bend, run), moving),
-        lerp(0.16, lerp(walkSplay, splay, run), moving),
-      ]);
     }
 
     // Shorten an overreaching step horizontally. Pulling the pelvis down
@@ -2757,21 +2766,24 @@
     const forearmLen = 0.27 * sc;
     for (let ai = 0; ai < 2; ai++) {
       const sd = ai === 0 ? -1 : 1;
-      const sx = sd * 0.175 * sc;
+      const offset = [sd * 0.175 * sc, 0, 0];
+      const [sx, rise, depth] = isRunnerOnly ? m3MulVec(pose.R3, offset) : offset;
+      const sy = shY - 0.02 * sc + rise;
+      const sz = shZ + depth;
       let handPos, elbow;
       if (!pose.gripTargets) {
         const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ai], sd);
-        elbow = [sx, shY - 0.02 * sc, shZ].map((value, axis) => value + uUpper[axis] * upperArmLen);
+        elbow = [sx, sy, sz].map((value, axis) => value + uUpper[axis] * upperArmLen);
         handPos = elbow.map((value, axis) => value + uFore[axis] * forearmLen);
       } else {
         handPos = pose.gripTargets[ai];
-        elbow = solveTwoBoneIK(sx, shY - 0.02 * sc, shZ, handPos[0], handPos[1], handPos[2], upperArmLen, forearmLen, sd * 0.42, -0.78, 0.46);
+        elbow = solveTwoBoneIK(sx, sy, sz, handPos[0], handPos[1], handPos[2], upperArmLen, forearmLen, sd * 0.42, -0.78, 0.46);
       }
       const sleeveX = lerp(sx, elbow[0], 0.55);
-      const sleeveY = lerp(shY - 0.02 * sc, elbow[1], 0.55);
-      const sleeveZ = lerp(shZ, elbow[2], 0.55);
-      addEllipsoid(sx, shY - 0.02 * sc, shZ, 0.052 * sc, 0.052 * sc, 0.052 * sc, 4, 8, cJersey, 0.10, 0);
-      addLimb(sx, shY - 0.02 * sc, shZ, sleeveX, sleeveY, sleeveZ, 0.048 * sc, 0.042 * sc, 8, cJersey, 0.10);
+      const sleeveY = lerp(sy, elbow[1], 0.55);
+      const sleeveZ = lerp(sz, elbow[2], 0.55);
+      addEllipsoid(sx, sy, sz, 0.052 * sc, 0.052 * sc, 0.052 * sc, 4, 8, cJersey, 0.10, 0);
+      addLimb(sx, sy, sz, sleeveX, sleeveY, sleeveZ, 0.048 * sc, 0.042 * sc, 8, cJersey, 0.10);
       addLimb(sleeveX, sleeveY, sleeveZ, elbow[0], elbow[1], elbow[2], 0.040 * sc, 0.036 * sc, 8, cSkin, 0.12);
       addEllipsoid(elbow[0], elbow[1], elbow[2], 0.037 * sc, 0.037 * sc, 0.037 * sc, 4, 8, cSkin, 0.12, 0);
       addLimb(elbow[0], elbow[1], elbow[2], handPos[0], handPos[1], handPos[2], 0.035 * sc, 0.029 * sc, 8, cSkin, 0.12);

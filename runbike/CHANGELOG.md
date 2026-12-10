@@ -1,3 +1,7 @@
+## 0.2.1
+- Keep the free runner leaning forward through each stride and compensate for changes in road grade.
+- Turn the shoulders with the forward-swinging arm during walking, running, and sprinting.
+
 ## 0.2.0
 - Add full-body motion-captured walking, running, and sprinting for the free runner. Auto mode blends from walking to running, and the sprint blends in between 32 and 40 km/h.
 - Refine foot contact, arm swing, hand clearance, and the runner's gaze.
