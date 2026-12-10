@@ -1,0 +1,10 @@
+## 0.2.0
+- Add full-body motion-captured walking, running, and sprinting for the free runner. Auto mode blends from walking to running, and the sprint blends in between 32 and 40 km/h.
+- Refine foot contact, arm swing, hand clearance, and the runner's gaze.
+- Refine the Fliz collar, rear wheel placement, and rider fit. Include the treadmill, Halfbike, and GlideCycle styles.
+- Motion data from the Carnegie Mellon University Graphics Lab Motion Capture Database, trials 16_32, 16_36, and 16_46. The database was created with funding from NSF EIA-0196217.
+
+## 0.1.0
+- Initial release: 3D Lopifit-style treadmill bike mesh with moving running belt slats, fenders, front disc brake, rear luggage rack & battery pack, tall cruiser stem & swept-back handlebars
+- Automatic activation when Biketerra Control mode is set to `HR to Power` (plus `always` / `off` override)
+- Biomechanical 22-bone real avatar standing/walking/jogging/running IK solver with stopped kickstand idle pose, coasting stance, real shadow-map shadows, and corner leaning

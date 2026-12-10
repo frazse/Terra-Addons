@@ -1,0 +1,66 @@
+{
+  "id": "runbike",
+  "name": "RunBike",
+  "version": "0.2.0",
+  "category": "Camera",
+  "description": "Treadmill bike, Fliz and other running-bike styles, plus a motion-captured free runner for HR to Power.",
+  "matches": ["https://biketerra.com/ride*", "https://biketerra.com/spectate*"],
+  "js": ["main.js"],
+  "enabled": true,
+  "settings": [
+    {
+      "key": "activationMode",
+      "label": "Activation mode",
+      "type": "select",
+      "options": ["auto", "always", "off"],
+      "default": "auto",
+      "description": "auto = activate automatically when Biketerra's Control mode is set to 'HR to Power'; always = replace your rider immediately; off = disabled."
+    },
+    {
+      "key": "bikeStyle",
+      "label": "Bike / running style",
+      "type": "select",
+      "options": ["treadmill", "fliz", "halfbike", "glidecycle", "runner"],
+      "default": "treadmill",
+      "description": "treadmill = Lopifit treadmill bike; fliz = Fliz harness running bike; halfbike = Halfbike standing lean-to-steer; glidecycle = GlideCycle overhead-arch running bike; runner = free running (no bike)."
+    },
+    {
+      "key": "avatarMode",
+      "label": "Runner avatar",
+      "type": "select",
+      "options": ["real", "stylized"],
+      "default": "real",
+      "description": "real = animate your actual Biketerra player avatar (jersey, helmet, face, shadows) on the RunBike; stylized = procedural fallback runner."
+    },
+    {
+      "key": "gaitStyle",
+      "label": "Gait style",
+      "type": "select",
+      "options": ["auto", "walk", "run"],
+      "default": "auto",
+      "description": "auto = blend from walking into running as speed rises; walk = always walk; run = skip walking. The free runner blends into a sprint between 32 and 40 km/h in auto and run."
+    },
+    {
+      "key": "colorSource",
+      "label": "RunBike color theme",
+      "type": "select",
+      "options": ["rider_bike", "custom"],
+      "default": "rider_bike",
+      "description": "rider_bike = use your Biketerra bike_frame_color for the frame and bike_sidewall_color for the tires; custom = use the custom colors below."
+    },
+    {
+      "key": "frameColor",
+      "label": "Custom frame color",
+      "type": "color",
+      "default": "#1d4ed8",
+      "description": "Primary frame, fender, and luggage rack color when 'custom' is selected (Lopifit blue by default)."
+    },
+    {
+      "key": "trimColor",
+      "label": "Custom trim & stem color",
+      "type": "color",
+      "default": "#cbd5e1",
+      "description": "Deck side trim, tall stem, and swept cruiser handlebar color when 'custom' is selected."
+    }
+  ]
+}
