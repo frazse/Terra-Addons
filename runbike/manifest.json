@@ -1,7 +1,7 @@
 {
   "id": "runbike",
   "name": "RunBike",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "category": "Camera",
   "description": "Treadmill bike, Fliz and other running-bike styles, plus a motion-captured free runner for HR to Power.",
   "matches": ["https://biketerra.com/ride*", "https://biketerra.com/spectate*"],
@@ -39,6 +39,14 @@
       "options": ["auto", "walk", "run"],
       "default": "auto",
       "description": "auto = blend from walking into running as speed rises; walk = always walk; run = skip walking. The free runner blends into a sprint between 32 and 40 km/h in auto and run."
+    },
+    {
+      "key": "motionCapture",
+      "label": "Runner motion capture",
+      "type": "select",
+      "options": ["accad-walk-cmu", "cmu"],
+      "default": "accad-walk-cmu",
+      "description": "accad-walk-cmu uses the ACCAD walk with CMU running and sprinting; cmu uses the original CMU gait set."
     },
     {
       "key": "colorSource",

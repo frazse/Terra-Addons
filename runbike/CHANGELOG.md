@@ -1,3 +1,8 @@
+## 0.2.5
+- Default the free runner to an ACCAD walk with the existing CMU run and sprint. The original CMU gait set is available in Runner motion capture.
+- Bring the arms closer at idle and during the ACCAD walk. Mirror the walking arm swing with a half-stride offset.
+- Walking motion adapted from Ohio State University’s [ACCAD Open Motion Project](https://accad.ohio-state.edu/research/motion-lab/mocap-system-and-data), Male2_B3_Walk, under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+
 ## 0.2.4
 - Keep the free runner’s hands open with gently curved fingers, palms facing each other, and wrists aligned with the forearms.
 - Respond faster to sharp bends and use shorter, quicker, slightly wider steps through tight turns.

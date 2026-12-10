@@ -1,4 +1,4 @@
-/* RunBike v0.2.4
+/* RunBike v0.2.5
  * Replaces Biketerra's default bike + seated cycling pose with a 3D Lopifit-style
  * treadmill bike and an animated standing/walking/running rider when Control mode
  * is set to "HR to Power" (or when activationMode is "always").
@@ -24,6 +24,7 @@
     activationMode: 'auto',     // 'auto' | 'always' | 'off'
     bikeStyle: 'treadmill',     // 'treadmill' | 'fliz' | 'runner'
     avatarMode: 'real',         // 'real' | 'stylized'
+    motionCapture: 'accad-walk-cmu',
     gaitStyle: 'auto',          // 'auto' | 'walk' | 'run'
     colorSource: 'rider_bike',  // 'rider_bike' | 'custom'
     frameColor: '#1d4ed8',      // Lopifit cobalt blue
@@ -1185,6 +1186,49 @@
     [0.886, 12.344, -7.333, -6.817, -3.642, -6.934, 34.076, 24.258, 1.924, 0.042, 53.261, 115.272, 8.07, -22.261, 45.941, -88, 0.239, 18.278, 120.46, 9.102],
   ];
 
+  // Ohio State University ACCAD Open Motion Project, Male2_B3_Walk,
+  // frames 309–430 at 120 fps. Retargeted for the RunBike avatar.
+  // https://accad.ohio-state.edu/research/motion-lab/mocap-system-and-data
+  // CC BY 3.0 https://creativecommons.org/licenses/by/3.0/
+  const ACCAD_WALK_CAPTURE = [
+    [0.8664, 6.9651, 9.4516, -2.2455, -1.6216, 25.3868, 30.8465, 10.4343, 28.0, 0.019, 33.2391, 18.5919, 9.2016, -9.2591, 24.8193, -18.6486, 0.0, -12.0977, 42.4873, 16.3827],
+    [0.8563, 6.9282, 10.1105, -2.6229, -1.5899, 25.0407, 32.5017, 15.1983, 28.0, 0.0081, 34.4003, 18.1579, 8.5891, -10.5588, 28.2199, -22.8366, 0.0, -13.1478, 43.455, 17.1529],
+    [0.8477, 6.5689, 10.0701, -3.1052, -1.6524, 24.9476, 34.0619, 22.1615, 21.94, -0.0001, 35.0414, 17.5733, 8.2147, -12.0671, 31.1147, -33.3982, 0.0, -12.3928, 44.8785, 18.0099],
+    [0.8429, 5.9978, 9.2265, -3.3282, -1.5143, 24.6989, 34.6227, 28.1282, 11.4874, -0.0, 34.8619, 16.8245, 8.1627, -11.7824, 36.5929, -46.4397, 0.0, -10.4915, 46.3227, 18.6107],
+    [0.8423, 5.5272, 7.8326, -3.6102, -1.1476, 24.8227, 34.3861, 33.2927, 4.3242, 0.0014, 33.8035, 16.1097, 8.322, -9.4731, 44.1714, -60.0377, 0.0, -7.5156, 47.4002, 19.0739],
+    [0.8452, 5.4063, 6.5362, -3.333, -0.6057, 24.8979, 33.0339, 36.596, 1.5522, 0.0033, 32.4319, 16.1153, 8.9485, -5.1812, 53.1139, -73.2157, 0.0226, -4.1571, 47.4383, 18.475],
+    [0.8516, 5.544, 5.703, -2.4758, -0.694, 24.998, 30.5735, 37.8435, 0.8692, 0.0045, 31.1422, 17.251, 9.4705, 0.6266, 61.9675, -79.7326, 0.0519, -0.9971, 45.9401, 18.3384],
+    [0.8592, 5.6663, 5.1089, -1.101, -0.2411, 25.5367, 27.3797, 37.5823, 0.0861, 0.0056, 29.5151, 19.2958, 10.3183, 6.8469, 68.5745, -75.6464, 0.06, 2.1911, 43.4505, 17.3553],
+    [0.8698, 5.7217, 4.0544, -0.0266, 0.2603, 26.3873, 23.6384, 36.092, -0.4784, 0.0057, 27.1921, 21.2958, 11.6938, 12.4196, 71.3138, -68.2788, 0.0549, 5.6499, 40.6678, 16.6887],
+    [0.8794, 5.6565, 2.7239, 0.8652, 0.8445, 27.4712, 19.8285, 34.3089, -1.4651, 0.0046, 24.5773, 23.6131, 13.2208, 17.4271, 71.1665, -58.8825, 0.042, 9.0887, 37.2185, 16.0307],
+    [0.887, 5.6578, 1.3461, 1.6698, 1.4205, 28.2903, 16.0082, 32.2084, -2.2333, 0.0044, 22.1118, 26.9263, 14.4899, 21.8063, 68.5682, -46.6513, 0.0278, 12.3728, 33.3151, 15.4194],
+    [0.8923, 5.7007, -0.0286, 2.2507, 2.0471, 29.2435, 12.485, 30.5643, -3.1395, 0.0048, 19.4465, 30.3175, 15.9574, 25.2002, 63.2602, -34.5068, 0.0155, 15.4793, 29.4649, 14.7937],
+    [0.8938, 5.7685, -1.5193, 2.7098, 2.5611, 29.9265, 9.1913, 29.4477, -4.8066, 0.0025, 16.3227, 33.1545, 17.4251, 27.5502, 55.4997, -23.1538, 0.0065, 18.4369, 25.9976, 14.5734],
+    [0.8917, 5.8217, -3.1114, 3.1211, 3.4279, 29.8783, 5.8469, 28.4181, -6.8457, 0.0, 12.9226, 35.6533, 19.0846, 28.8876, 45.7748, -11.3519, 0.0073, 21.3579, 22.9287, 14.1938],
+    [0.8885, 5.7906, -4.4996, 3.3944, 4.1232, 29.6243, 2.322, 27.2988, -7.8924, 0.0, 9.4481, 38.0507, 20.6596, 29.0358, 34.0553, 1.6411, 0.0197, 24.328, 20.6621, 14.1314],
+    [0.8842, 5.8724, -5.8996, 3.4848, 4.7693, 29.7899, -1.0086, 26.3057, -10.3037, 0.0, 5.7439, 39.5954, 21.9173, 28.4065, 21.1592, 13.0431, 0.006, 26.9454, 18.4002, 13.9912],
+    [0.878, 5.8983, -7.0459, 3.7354, 5.3443, 29.5318, -4.3625, 25.6045, -12.1766, 0.0, 2.8383, 41.5923, 23.2427, 28.474, 11.5148, 22.1788, 0.0101, 29.7982, 17.646, 13.5378],
+    [0.8696, 5.9093, -7.8873, 4.0143, 5.7271, 29.0968, -7.4669, 25.5637, -14.9232, 0.0, 0.5066, 43.4661, 24.0681, 29.5566, 7.361, 26.2313, 0.0166, 32.4146, 17.3583, 13.3913],
+    [0.8596, 5.9131, -8.3891, 4.2557, 6.275, 28.5948, -9.9186, 26.7931, -18.6095, 0.0, -1.1984, 45.15, 24.9762, 31.3467, 9.2162, 26.4675, 0.0127, 34.1623, 16.8196, 12.9992],
+    [0.849, 5.7935, -8.568, 4.6728, 6.2367, 28.3396, -11.9257, 29.0394, -23.9374, 0.0, -1.8445, 46.6852, 25.3324, 33.3583, 15.6465, 23.3983, 0.0005, 35.1352, 16.0557, 12.9402],
+    [0.8417, 5.3523, -8.5197, 5.1747, 6.5245, 28.7358, -13.5737, 31.6283, -32.2952, 0.0, -1.1983, 48.0811, 25.7643, 35.1994, 23.9706, 15.3011, 0.0, 35.3995, 15.2143, 12.7142],
+    [0.835, 4.7142, -8.5416, 5.3204, 6.5346, 28.8052, -13.6423, 36.6693, -43.5867, 0.0, -0.0795, 49.1801, 25.7425, 36.2786, 31.469, 7.1741, 0.0, 34.9309, 14.7352, 12.7221],
+    [0.8325, 4.4562, -7.503, 5.8237, 6.2405, 28.6901, -11.9322, 43.4132, -55.0333, 0.0, 2.2964, 49.8331, 25.3558, 35.9162, 36.2839, 3.1548, 0.0, 33.5612, 14.4333, 12.6851],
+    [0.8336, 4.4376, -6.6672, 5.7887, 5.6158, 28.5774, -8.1242, 51.9038, -64.5187, 0.0233, 4.5344, 49.2418, 24.6517, 34.7549, 39.9629, 1.3483, 0.0, 31.3518, 14.7971, 12.8826],
+    [0.8371, 4.5573, -6.0388, 5.2068, 5.0248, 28.5527, -3.1166, 60.0445, -68.3546, 0.044, 6.185, 46.976, 23.5076, 32.313, 41.365, 0.5643, 0.0, 28.6824, 16.1405, 12.822],
+    [0.8469, 4.6338, -5.2595, 4.3168, 4.3471, 28.6521, 2.2873, 65.9082, -66.0929, 0.0552, 7.4584, 43.2499, 22.0, 28.6847, 40.3623, 0.1699, 0.0007, 25.6889, 18.451, 13.0375],
+    [0.8582, 4.6155, -4.3564, 3.3723, 3.7135, 29.0075, 7.8507, 68.8488, -60.2409, 0.0536, 9.1193, 38.9597, 20.3146, 24.6828, 38.447, -0.452, 0.0001, 22.3462, 21.4938, 13.2361],
+    [0.8686, 4.7392, -4.0133, 2.614, 3.1406, 29.5305, 13.5678, 69.5872, -52.0597, 0.0438, 11.1797, 34.7728, 18.5833, 20.4236, 35.7732, -1.1337, 0.0, 18.8156, 24.8032, 13.5558],
+    [0.8773, 4.6277, -2.5284, 2.0164, 2.7712, 30.1787, 18.0374, 67.0628, -43.1536, 0.0293, 13.3148, 30.5653, 17.1599, 16.4893, 33.5698, -2.229, 0.0, 15.1584, 28.0433, 13.555],
+    [0.8835, 4.6186, -1.0132, 1.4777, 2.3513, 30.2644, 21.7452, 62.2012, -31.8689, 0.0177, 15.4866, 26.696, 16.019, 12.8179, 31.6767, -4.0726, 0.0, 11.5405, 31.3814, 13.5784],
+    [0.8871, 4.7971, 0.2595, 0.8666, 1.7366, 29.9746, 24.5795, 54.9044, -20.5785, 0.0101, 17.7836, 23.3261, 15.044, 9.3252, 30.082, -5.987, 0.0, 7.826, 34.5689, 13.8753],
+    [0.8887, 5.0915, 1.7358, 0.4449, 1.1917, 29.3715, 26.3241, 45.3188, -9.3307, 0.0119, 20.2387, 21.0654, 14.2756, 5.9227, 28.6185, -7.5561, 0.0, 4.043, 37.2933, 14.0316],
+    [0.8875, 5.4186, 3.7245, -0.0006, 0.4137, 28.4858, 26.9577, 34.1022, 3.2517, 0.018, 23.2004, 20.1324, 13.0309, 2.4682, 27.0236, -8.7008, 0.0, 0.0761, 39.2162, 14.4029],
+    [0.8856, 5.8279, 5.5015, -0.4037, -0.2615, 27.8448, 26.9311, 22.1473, 15.9402, 0.0055, 26.071, 19.3457, 12.045, -1.0806, 25.2539, -9.4429, 0.0, -4.185, 39.9481, 14.8189],
+    [0.8822, 6.2661, 6.9054, -0.9379, -0.9784, 27.1704, 27.7247, 13.5222, 25.608, 0.0126, 28.9039, 18.8636, 11.0089, -4.7241, 23.1409, -11.5706, 0.0, -7.0261, 41.7876, 15.4852],
+    [0.8759, 6.7147, 8.346, -1.5462, -1.5016, 26.3531, 29.108, 9.3319, 28.0, 0.0215, 31.4346, 18.6932, 9.9979, -7.4913, 22.8293, -15.2011, 0.0, -9.7863, 42.4419, 16.1174],
+  ];
+
   function sampleCaptureRow(capture, phase) {
     const n = capture.length;
     const frame = phase * n;
@@ -1199,18 +1243,26 @@
   }
 
   function sampleRunnerCapture(phase, walking, sprint = 0) {
-    const base = sampleCaptureRow(walking ? WALK_CAPTURE : RUN_CAPTURE, phase);
+    const accadWalk = walking && S.motionCapture !== 'cmu';
+    const base = sampleCaptureRow(walking ? (accadWalk ? ACCAD_WALK_CAPTURE : WALK_CAPTURE) : RUN_CAPTURE, phase);
     const fast = sprint > 0 ? sampleCaptureRow(SPRINT_CAPTURE, phase) : null;
     const values = fast ? base.map((value, i) => lerp(value, fast[i], sprint)) : base;
     const radians = Math.PI / 180;
     const leg = (i) => [values[i] * radians, values[i + 1] * radians, values[i + 2] * radians, values[i + 3]];
-    const arm = (i) => [
-      (walking ? values[i + 4] : (values[i + 4] - lerp(24, 28, sprint)) * lerp(2.15, 1.48, sprint) + 14) * radians,
-      (walking ? values[i + 5] : clamp(87 + (values[i + 5] - 116) * 0.28, 79, 96)) * radians,
-      clamp(values[i + 6], 10, 18) * radians,
-    ];
+    const arm = (i) => {
+      if (accadWalk) {
+        const row = i === 6 ? base : sampleCaptureRow(ACCAD_WALK_CAPTURE, (phase + 0.5) % 1);
+        return [(row[10] - 12) * radians, (row[11] - 4) * radians, clamp(row[12], 10, 18) * 0.55 * radians];
+      }
+      return [
+        (walking ? values[i + 4] : (values[i + 4] - lerp(24, 28, sprint)) * lerp(2.15, 1.48, sprint) + 14) * radians,
+        (walking ? values[i + 5] : clamp(87 + (values[i + 5] - 116) * 0.28, 79, 96)) * radians,
+        clamp(values[i + 6], 10, 18) * radians,
+      ];
+    };
     return {
-      hip: values[0],
+      hip: accadWalk ? lerp(0.866, values[0], 0.65) : values[0],
+      rightContact: accadWalk ? 0.495868 : 63 / 129,
       lean: values[1] * radians,
       pelvisYaw: values[2] * radians,
       chestYaw: values[3] * radians,
@@ -1221,14 +1273,14 @@
     };
   }
 
-  function runnerArmDirections([swing, bend, splay], side, arc, walking, cornerRoll) {
+  function runnerArmDirections([swing, bend, splay], side, arc, walking, cornerRoll, clearanceScale = 1) {
     const foreAngle = swing - bend;
     const forward = 1 - smoothstep(-0.25, 0.55, swing);
     // The lower walking hands pass the thighs. Give them more room before
     // blending into the higher, inward sweep of the running arm swing.
-    const lateral = Math.sin(splay) + 0.018 * arc + (0.035 + 0.025 * arc) * (1 - forward) + 0.11 * walking;
+    const lateral = Math.sin(splay) + 0.018 * arc + (0.035 + 0.025 * arc) * (1 - forward) + 0.11 * walking * clearanceScale;
     const runForeSplay = lerp(0.055 + 0.025 * arc, -0.115 - 0.042 * arc, forward);
-    const foreSplay = lerp(runForeSplay, 0.15, walking);
+    const foreSplay = lerp(runForeSplay, 0.15 * clearanceScale, walking);
     const directions = [
       vNorm([side * lateral, -Math.cos(swing), Math.sin(swing)]),
       vNorm([side * foreSplay, -Math.cos(foreAngle), Math.sin(foreAngle)]),
@@ -1448,18 +1500,19 @@
     const hipYaw = lerp(walk.pelvisYaw * 0.44, clip.pelvisYaw * 0.55, run) * moving;
     const armArc = run * lerp(1, 1.4, sprint);
     const walkingArmClearance = 1 - run;
+    const armClearanceScale = S.motionCapture === 'cmu' ? 1 : 0.50;
     const armAngles = clip.arms.map(([swing, bend, splay], i) => {
       const [walkSwing, walkBend, walkSplay] = walk.arms[i];
       return [
         lerp(walkSwing, swing, run) * moving,
         lerp(0.30, lerp(walkBend, bend, run), moving),
-        lerp(0.16, lerp(walkSplay, splay, run), moving),
+        lerp(0.16 * armClearanceScale, lerp(walkSplay, splay, run), moving),
       ];
     });
     // Drive shoulder turn from the retargeted swing. The captured chest can
     // lead in the wrong direction after the arms have been repositioned.
     const [leftSwing, rightSwing] = armAngles.map((angles, i) => {
-      const [upper, fore] = runnerArmDirections(angles, i === 0 ? -1 : 1, armArc, walkingArmClearance);
+      const [upper, fore] = runnerArmDirections(angles, i === 0 ? -1 : 1, armArc, walkingArmClearance, null, armClearanceScale);
       return upper[2] + fore[2] * 0.9;
     });
     const chestYaw = (leftSwing - rightSwing) * lerp(0.075, 0.105, run);
@@ -1511,7 +1564,7 @@
       const footPitch = lerp(0, lerp(walkShoe, shoe, run), moving);
       const floor = (FOOT_ANKLE_H + soleLiftForPitch(footPitch)) * sc;
       const runContact = i === 0 ? 0 : lerp(45 / 93, 41 / 83, sprint);
-      const walkContact = i === 0 ? 0 : 63 / 129;
+      const walkContact = i === 0 ? 0 : walk.rightContact;
       const runPhase = (phase - runContact + 1) % 1;
       const walkPhase = (phase - walkContact + 1) % 1;
       const flight = Math.max(0, capturedLift) * smoothstep(lerp(0.30, 0.285, sprint), lerp(0.39, 0.37, sprint), runPhase) *
@@ -1556,7 +1609,7 @@
       return solveTwoBoneIK(x, y, z, ...foot, thigh * sc, shin * sc, 0, z - foot[2], dy);
     });
     return { style: 'runner', hipTarget: hip, R0, R1, R2, R3, R4, R5, footTargets, footPitches,
-      legHips, knees, armAngles, armArc, walkingArmClearance, cornerLean, cornerRoll, gripTargets: null, gripSegs: null };
+      legHips, knees, armAngles, armArc, walkingArmClearance, armClearanceScale, cornerLean, cornerRoll, gripTargets: null, gripSegs: null };
   }
 
   function computeRunnerPose(sc, st, lean, steerPt) {
@@ -1884,7 +1937,7 @@
       const handLen = vLen(vSub(BONE_BIND_RB[ar.haI], BONE_BIND_RB[ar.fiI])) * sc;
       let pWrist, gripDir, dorsalPose, poleX, poleY, poleZ, swingElbow;
       if (!pose.gripSegs) {
-        const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ar.idx], ar.side, pose.armArc, pose.walkingArmClearance, pose.cornerRoll);
+        const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ar.idx], ar.side, pose.armArc, pose.walkingArmClearance, pose.cornerRoll, pose.armClearanceScale);
         swingElbow = pUp.map((value, axis) => value + uUpper[axis] * ar.lUp);
         pWrist = swingElbow.map((value, axis) => value + uFore[axis] * ar.lFo);
       } else {
@@ -2863,7 +2916,7 @@
       const sz = shZ + depth;
       let handPos, elbow;
       if (!pose.gripTargets) {
-        const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ai], sd, pose.armArc, pose.walkingArmClearance, pose.cornerRoll);
+        const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ai], sd, pose.armArc, pose.walkingArmClearance, pose.cornerRoll, pose.armClearanceScale);
         elbow = [sx, sy, sz].map((value, axis) => value + uUpper[axis] * upperArmLen);
         handPos = elbow.map((value, axis) => value + uFore[axis] * forearmLen);
       } else {
