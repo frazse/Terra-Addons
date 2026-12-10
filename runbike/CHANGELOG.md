@@ -1,3 +1,7 @@
+## 0.2.3
+- Narrow the free runner’s ankle spacing at landing to about 12 cm walking, 8 cm running, and 5 cm sprinting at standard avatar scale. Give the swing foot more room as the shoes pass.
+- Move the hands clear of the thighs during walking. Use looser fingers while walking and a relaxed fist with a tucked thumb during running and sprinting.
+
 ## 0.2.2
 - Add subtle inward lean through the free runner’s torso, arms, and pelvis in road bends, with a shorter inside stride and a longer outside stride.
 - Turn the runner’s head into corners and widen the lateral hand swing during running and sprinting.

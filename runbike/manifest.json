@@ -1,7 +1,7 @@
 {
   "id": "runbike",
   "name": "RunBike",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "category": "Camera",
   "description": "Treadmill bike, Fliz and other running-bike styles, plus a motion-captured free runner for HR to Power.",
   "matches": ["https://biketerra.com/ride*", "https://biketerra.com/spectate*"],

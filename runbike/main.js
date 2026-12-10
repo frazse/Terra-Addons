@@ -1,4 +1,4 @@
-/* RunBike v0.2.2
+/* RunBike v0.2.3
  * Replaces Biketerra's default bike + seated cycling pose with a 3D Lopifit-style
  * treadmill bike and an animated standing/walking/running rider when Control mode
  * is set to "HR to Power" (or when activationMode is "always").
@@ -1219,11 +1219,14 @@
     };
   }
 
-  function runnerArmDirections([swing, bend, splay], side, arc, cornerRoll) {
+  function runnerArmDirections([swing, bend, splay], side, arc, walking, cornerRoll) {
     const foreAngle = swing - bend;
     const forward = 1 - smoothstep(-0.25, 0.55, swing);
-    const lateral = Math.sin(splay) + 0.018 * arc + (0.035 + 0.025 * arc) * (1 - forward);
-    const foreSplay = lerp(0.055 + 0.025 * arc, -0.115 - 0.042 * arc, forward);
+    // The lower walking hands pass the thighs. Give them more room before
+    // blending into the higher, inward sweep of the running arm swing.
+    const lateral = Math.sin(splay) + 0.018 * arc + (0.035 + 0.025 * arc) * (1 - forward) + 0.065 * walking;
+    const runForeSplay = lerp(0.055 + 0.025 * arc, -0.115 - 0.042 * arc, forward);
+    const foreSplay = lerp(runForeSplay, 0.095, walking);
     const directions = [
       vNorm([side * lateral, -Math.cos(swing), Math.sin(swing)]),
       vNorm([side * foreSplay, -Math.cos(foreAngle), Math.sin(foreAngle)]),
@@ -1441,6 +1444,7 @@
     const pitch = lerp(0, lerp(-0.10, -clip.lean * 0.78 - 0.045 * speedLean, run), moving) - slope * 0.35;
     const hipYaw = lerp(walk.pelvisYaw * 0.44, clip.pelvisYaw * 0.55, run) * moving;
     const armArc = run * lerp(1, 1.4, sprint);
+    const walkingArmClearance = 1 - run;
     const armAngles = clip.arms.map(([swing, bend, splay], i) => {
       const [walkSwing, walkBend, walkSplay] = walk.arms[i];
       return [
@@ -1452,7 +1456,7 @@
     // Drive shoulder turn from the retargeted swing. The captured chest can
     // lead in the wrong direction after the arms have been repositioned.
     const [leftSwing, rightSwing] = armAngles.map((angles, i) => {
-      const [upper, fore] = runnerArmDirections(angles, i === 0 ? -1 : 1, armArc);
+      const [upper, fore] = runnerArmDirections(angles, i === 0 ? -1 : 1, armArc, walkingArmClearance);
       return upper[2] + fore[2] * 0.9;
     });
     const chestYaw = (leftSwing - rightSwing) * lerp(0.075, 0.105, run);
@@ -1461,6 +1465,8 @@
     const inward = -Math.sin(cornerLean);
     const cornerFootOffset = inward * 0.11 * sc;
     const cornerStanceWidth = Math.abs(inward) * 0.10 * sc;
+    const stepWidth = lerp(0.12, lerp(0.08, 0.05, sprint), run);
+    const halfStance = lerp(0.106, stepWidth * 0.5, moving) * sc + cornerStanceWidth;
     const rock = lerp(walk.rock, clip.rock - 0.041, run) * 0.38 * moving;
     // Keep the ribcage leaning forward through the stride and counter the
     // road-aligned basis as the road pitches. The pelvis still follows the gait.
@@ -1510,12 +1516,23 @@
       const step = Math.max(0, walkLift) * smoothstep(0.56, 0.65, walkPhase) *
         (1 - smoothstep(0.92, 1, walkPhase));
       footTargets.push([
-        side * (lerp(0.106, 0.092, moving) * sc + cornerStanceWidth) + cornerFootOffset,
+        side * halfStance + cornerFootOffset,
         floor + lerp(step, flight, run) * sc * moving,
         lerp(hip[2] - side * 0.012 * sc, lerp(footZ(walkUpper, walkKnee), footZ(upper, knee), run), moving),
       ]);
       footPitches.push(footPitch);
     }
+
+    // Widen just enough for the shoes to pass. Prefer moving the lifted foot
+    // so the planted foot travels as little as possible across the ground.
+    const [leftFoot, rightFoot] = footTargets;
+    const footRise = rightFoot[1] - leftFoot[1];
+    const passing = (1 - smoothstep(0.16 * sc, 0.28 * sc, Math.abs(rightFoot[2] - leftFoot[2]))) *
+      (1 - smoothstep(0.045 * sc, 0.11 * sc, Math.abs(footRise)));
+    const extraWidth = Math.max(0, 0.102 * sc - 2 * halfStance) * passing;
+    const rightShare = smoothstep(-0.055 * sc, 0.055 * sc, footRise);
+    leftFoot[0] -= extraWidth * (1 - rightShare);
+    rightFoot[0] += extraWidth * rightShare;
 
     // Shorten an overreaching step horizontally. Pulling the pelvis down
     // whenever a foot nears full extension makes the torso hitch twice a stride.
@@ -1536,7 +1553,7 @@
       return solveTwoBoneIK(x, y, z, ...foot, thigh * sc, shin * sc, 0, z - foot[2], dy);
     });
     return { style: 'runner', hipTarget: hip, R0, R1, R2, R3, R4, R5, footTargets, footPitches,
-      legHips, knees, armAngles, armArc, cornerLean, cornerRoll, gripTargets: null, gripSegs: null };
+      legHips, knees, armAngles, armArc, walkingArmClearance, cornerLean, cornerRoll, gripTargets: null, gripSegs: null };
   }
 
   function computeRunnerPose(sc, st, lean, steerPt) {
@@ -1864,7 +1881,7 @@
       const handLen = vLen(vSub(BONE_BIND_RB[ar.haI], BONE_BIND_RB[ar.fiI])) * sc;
       let pWrist, gripDir, dorsalPose, poleX, poleY, poleZ, swingElbow;
       if (!pose.gripSegs) {
-        const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ar.idx], ar.side, pose.armArc, pose.cornerRoll);
+        const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ar.idx], ar.side, pose.armArc, pose.walkingArmClearance, pose.cornerRoll);
         swingElbow = pUp.map((value, axis) => value + uUpper[axis] * ar.lUp);
         pWrist = swingElbow.map((value, axis) => value + uFore[axis] * ar.lFo);
         gripDir = uFore;
@@ -1991,10 +2008,12 @@
       const inPlane = vNorm(vCross(nPlane, axU));
       const rUp = m3Mul(m3AnisoScale(inPlane, 1.08, nPlane, 1.02), rUp0);
 
-      // Curl fingers (grip on handlebar, or softer relaxed running fist when free-running)
-      const fC1 = pose.gripSegs ? 0.55 : 0.52;
-      const fC2 = pose.gripSegs ? 1.25 : 1.14;
-      const fC3 = pose.gripSegs ? 1.90 : 1.53;
+      // Walk with loose fingers, then curl the middle and distal joints into
+      // a relaxed fist as the arms rise into the running swing.
+      const relaxed = pose.walkingArmClearance ?? 0;
+      const fC1 = pose.gripSegs ? 0.55 : lerp(0.68, 0.36, relaxed);
+      const fC2 = pose.gripSegs ? 1.25 : lerp(1.48, 0.83, relaxed);
+      const fC3 = pose.gripSegs ? 1.90 : lerp(2.10, 1.15, relaxed);
       const pFing = stepJoint(pWristActual, rHand, ar.haI, ar.fiI);
       const rFing = m3Mul(rHand, m3RotY(ar.side * fC1));
       const pFingMid = stepJoint(pFing, rFing, ar.fiI, ar.fmI);
@@ -2007,11 +2026,11 @@
       const pThumb = stepJoint(pWristActual, rHand, ar.haI, ar.thI);
       const rThumb = m3Mul(rHand, pose.gripSegs
         ? m3Mul(m3RotX(-0.74), m3RotZ(ar.side * 0.96))
-        : m3Mul(m3RotX(-0.55), m3RotZ(ar.side * 0.65)));
+        : m3Mul(m3RotX(lerp(-0.69, -0.44, relaxed)), m3RotZ(ar.side * lerp(0.86, 0.54, relaxed))));
       const pThumbTip = stepJoint(pThumb, rThumb, ar.thI, ar.ttI);
       const rThumbTip = m3Mul(rHand, pose.gripSegs
         ? m3Mul(m3RotX(-1.26), m3RotZ(ar.side * 1.68))
-        : m3Mul(m3RotX(-0.95), m3RotZ(ar.side * 1.15)));
+        : m3Mul(m3RotX(lerp(-1.07, -0.73, relaxed)), m3RotZ(ar.side * lerp(1.34, 0.96, relaxed))));
 
       const swingQ = m3Swing(
         m3MulVec(pose.R3, vSub(BONE_BIND_RB[ar.foI], BONE_BIND_RB[ar.upI])),
@@ -2811,7 +2830,7 @@
       const sz = shZ + depth;
       let handPos, elbow;
       if (!pose.gripTargets) {
-        const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ai], sd, pose.armArc, pose.cornerRoll);
+        const [uUpper, uFore] = runnerArmDirections(pose.armAngles[ai], sd, pose.armArc, pose.walkingArmClearance, pose.cornerRoll);
         elbow = [sx, sy, sz].map((value, axis) => value + uUpper[axis] * upperArmLen);
         handPos = elbow.map((value, axis) => value + uFore[axis] * forearmLen);
       } else {
