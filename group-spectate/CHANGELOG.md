@@ -1,3 +1,8 @@
+## 0.4.3
+- Smooth Drone travel speed through tight shortcut bends and keep the banked follow camera moving on descents.
+- Keep Drone motion steady as riders join or leave, and maintain ground clearance on normal routes.
+- Raise the drone over the rendered terrain surface, including where the camera lens approaches a steep bank.
+
 ## 0.4.2
 - Jump to the rider after a long relocation by default. Enable Teleport flyover to travel above the terrain instead.
 

@@ -1,7 +1,7 @@
 {
   "id": "group-spectate",
   "name": "Group Spectate",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "category": "Camera",
   "description": "Focus Biketerra's camera on the mean position of a group. Toggle focal-anchored Group View from the pill next to Group Cam (or Zwift Ride LB + Right Power) to follow your/focal rider's pack, or Ctrl+click a group header / pick any live pack.",
   "matches": ["https://biketerra.com/ride*", "https://biketerra.com/spectate*"],
