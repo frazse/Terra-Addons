@@ -1,3 +1,6 @@
+## 0.2.6
+- Keep the running animation and bike replacement attached to the correct rider when avatars overlap.
+
 ## 0.2.5
 - Default the free runner to an ACCAD walk with the existing CMU run and sprint. The original CMU gait set is available in Runner motion capture.
 - Bring the arms closer at idle and during the ACCAD walk. Mirror the walking arm swing with a half-stride offset.

@@ -3013,12 +3013,14 @@
     origRender: null,
     gpu: null,
     origCreateTex: null,
+    origCreateBindGroup: null,
     origWriteBuffer: null,
     origUncaptured: null,
-    egoRiderBonesBuf: null,
-    lastOriginX: 0,
-    lastOriginZ: 0,
-    hasOrigin: false,
+    bindGroupBones: new WeakMap(),
+    boundsOwners: new WeakMap(),
+    boneOwners: new WeakMap(),
+    boneSamples: new WeakMap(),
+    frameBoneWrites: new Map(),
     bgl: null,
     shaderMod: null,
     pipe: null,
@@ -3082,88 +3084,36 @@
     return null;
   }
 
-  function matchRiderBonesWrite(buffer, data, dataOffset, size) {
-    if (!buffer || buffer.label !== 'rider_bones') return;
+  function captureRiderBonesWrite(buffer, data, dataOffset, size) {
     if (!(data instanceof Float32Array)) return;
     const off = dataOffset || 0;
-    const avail = data.length - off;
-    if (avail < 352) return;
-    const writeFloats = (size && size > 0) ? Math.min(size, avail) : avail;
+    const available = data.length - off;
+    const written = size > 0 ? Math.min(size, available) : available;
+    if (written < 352) return;
+    const x = data[off + 12], y = data[off + 13], z = data[off + 14];
+    if (![x, y, z].every(Number.isFinite)) return;
 
-    const bt = window.btApp;
-    const rc = bt && (bt.riderController || bt.rideController);
-    if (!rc) return;
-
-    const tx = data[off + 12], ty = data[off + 13], tz = data[off + 14];
-    if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(tz)) return;
-
-    const baseSim = (rc.ego && rc.ego.sim && rc.ego.sim.position)
-      ? rc.ego.sim
-      : (rc.focalRider && rc.focalRider.sim && rc.focalRider.sim.position ? rc.focalRider.sim : null);
-    const ox = renderer.hasOrigin ? renderer.lastOriginX : (baseSim ? baseSim.position.x : 0);
-    const oz = renderer.hasOrigin ? renderer.lastOriginZ : (baseSim ? baseSim.position.z : 0);
-    const wx = tx + ox, wz = tz + oz;
-
-    let bestRider = null;
-    let bestDist = 1.15;
-    let secondDist = Infinity;
-
-    const consider = (r) => {
-      if (!r || !r.sim || !r.sim.position || r._isTerraGhost) return;
-      if (Math.abs(ty - r.sim.position.y) > 1.8) return;
-      const d = Math.min(
-        Math.hypot(wx - r.sim.position.x, wz - r.sim.position.z),
-        r.sim.midPosition ? Math.hypot(wx - r.sim.midPosition.x, wz - r.sim.midPosition.z) : Infinity
-      );
-      if (d < bestDist) {
-        secondDist = bestDist;
-        bestDist = d;
-        bestRider = r;
-      } else if (d < secondDist) {
-        secondDist = d;
-      }
+    const sample = {
+      x, y, z, rightX: data[off + 8], rightY: data[off + 9], rightZ: data[off + 10],
+      floats: written >= 480 || buffer.size >= 1920 ? 480 : 352,
     };
+    renderer.boneSamples.set(buffer, sample);
+    renderer.frameBoneWrites.set(buffer, sample);
+  }
 
-    if (rc.ego) consider(rc.ego);
-    if (rc.focalRider && rc.focalRider !== rc.ego) consider(rc.focalRider);
-    if (Array.isArray(rc.riders)) {
-      for (let i = 0; i < rc.riders.length; i++) {
-        const r = rc.riders[i];
-        if (r && r !== rc.ego && r !== rc.focalRider) consider(r);
-      }
+  function updateNativeLean(sim, state, sample) {
+    if (!sample) return;
+    let forwardX = 0, forwardZ = -1;
+    if (sim.frontPosition && sim.position) {
+      const dx = sim.frontPosition.x - sim.position.x;
+      const dz = sim.frontPosition.z - sim.position.z;
+      const length = Math.hypot(dx, dz);
+      if (length > 0.1) { forwardX = dx / length; forwardZ = dz / length; }
     }
-
-    if (!bestRider || bestDist > secondDist - 0.04) return;
-
-    const st = getRiderState(bestRider);
-    const targetFloats = (writeFloats >= 480 || (buffer.size && buffer.size >= 1920)) ? 480 : 352;
-    if (!st.boneFloats || targetFloats > st.boneFloats) {
-      st.boneFloats = targetFloats;
+    const dot = -sample.rightX * forwardZ + sample.rightZ * forwardX;
+    if (Number.isFinite(dot) && Math.abs(dot) > 0.2) {
+      state.nativeLean = clamp(Math.atan2(-sample.rightY, dot), -0.45, 0.45);
     }
-    if (st.bonesBuf !== buffer) {
-      st.bonesBuf = buffer;
-      if (bestRider === rc.ego) {
-        renderer.egoRiderBonesBuf = buffer;
-        log(`captured ego rider_bones GPUBuffer (${st.boneFloats / 16} bones) for real-avatar running`);
-      }
-    }
-
-    try {
-      const r2x = data[off + 8], r2y = data[off + 9], r2z = data[off + 10];
-      let bfx = 0, bfz = -1;
-      const rSim = bestRider.sim;
-      if (rSim.frontPosition && rSim.position) {
-        const dx = rSim.frontPosition.x - rSim.position.x;
-        const dz = rSim.frontPosition.z - rSim.position.z;
-        const dl = Math.hypot(dx, dz);
-        if (dl > 0.1) { bfx = dx / dl; bfz = dz / dl; }
-      }
-      const brx = -bfz, brz = bfx;
-      const rDotR = r2x * brx + r2z * brz;
-      if (Number.isFinite(rDotR) && Math.abs(rDotR) > 0.2) {
-        st.nativeLean = clamp(Math.atan2(-r2y, rDotR), -0.45, 0.45);
-      }
-    } catch {}
   }
 
   function installGpuHooks(gpu) {
@@ -3187,6 +3137,23 @@
       };
     }
 
+    if (typeof gpu.createBindGroup === 'function') {
+      const original = gpu.createBindGroup;
+      renderer.origCreateBindGroup = original;
+      gpu.createBindGroup = function (desc) {
+        const group = original.call(this, desc);
+        try {
+          if (!cleaned) {
+            const buffer = desc?.entries?.find?.(entry => entry.binding === 0)?.resource?.buffer;
+            if (buffer?.label === 'rider_bones' || buffer?.label === 'bike_bones') {
+              renderer.bindGroupBones.set(group, buffer);
+            }
+          }
+        } catch {}
+        return group;
+      };
+    }
+
     if (gpu.queue && typeof gpu.queue.writeBuffer === 'function') {
       const origWB = gpu.queue.writeBuffer;
       const boundWB = origWB.bind(gpu.queue);
@@ -3194,7 +3161,7 @@
       gpu.queue.writeBuffer = function (buffer, bufferOffset, data, dataOffset, size) {
         try {
           if (!cleaned && buffer && buffer.label === 'rider_bones') {
-            matchRiderBonesWrite(buffer, data, dataOffset, size);
+            captureRiderBonesWrite(buffer, data, dataOffset, size);
           }
         } catch {}
         return boundWB(buffer, bufferOffset, data, dataOffset, size);
@@ -3240,6 +3207,9 @@
       if (renderer.origCreateTex) {
         try { renderer.gpu.createTexture = renderer.origCreateTex; } catch {}
       }
+      if (renderer.origCreateBindGroup) {
+        try { renderer.gpu.createBindGroup = renderer.origCreateBindGroup; } catch {}
+      }
       if (renderer.origWriteBuffer && renderer.gpu.queue) {
         try { renderer.gpu.queue.writeBuffer = renderer.origWriteBuffer; } catch {}
       }
@@ -3248,9 +3218,14 @@
       }
     }
     renderer.origCreateTex = null;
+    renderer.origCreateBindGroup = null;
     renderer.origWriteBuffer = null;
     renderer.origUncaptured = undefined;
-    renderer.egoRiderBonesBuf = null;
+    renderer.bindGroupBones = new WeakMap();
+    renderer.boundsOwners = new WeakMap();
+    renderer.boneOwners = new WeakMap();
+    renderer.boneSamples = new WeakMap();
+    renderer.frameBoneWrites.clear();
   }
 
   function ensurePipeline(gpu, colorFormat, depthFormat, sampleCount, reverseZ) {
@@ -3375,81 +3350,102 @@
     return best;
   }
 
-  function findRiderDraws(draws, fs, rc, targetRider) {
-    if (!Array.isArray(draws) || !draws.length || !rc || !targetRider || !targetRider.sim) return null;
-    const targetSim = targetRider.sim;
-    const others = [];
-    if (rc.ego && rc.ego !== targetRider && rc.ego.sim && rc.ego.sim !== targetSim) {
-      others.push(rc.ego.sim);
+  function boundDrawBones(draw) {
+    return renderer.bindGroupBones.get(draw?.groups?.[1]) ??
+      renderer.bindGroupBones.get(draw?.shadowGroups?.[1]);
+  }
+
+  function findRiderDraws(draws, fs, rc, rider, state, boneWrites) {
+    if (!Array.isArray(draws) || !draws.length || !rider?.sim) return null;
+    if (state.renderDevice !== renderer.gpu) {
+      state.renderDevice = renderer.gpu;
+      state.drawBounds = null;
+      state.bonesBuf = null;
+      state.boneFloats = 0;
     }
-    if (rc.focalRider && rc.focalRider !== targetRider && rc.focalRider !== rc.ego && rc.focalRider.sim && rc.focalRider.sim !== targetSim) {
-      others.push(rc.focalRider.sim);
+
+    const groups = new Map();
+    for (const draw of draws) {
+      if (!draw?.bounds || draw.bounds.length < 6 ||
+          (draw.pipeline !== 'skinned' && draw.pipeline !== 'spoke')) continue;
+      const owner = renderer.boundsOwners.get(draw.bounds);
+      if (owner && owner !== rider) continue;
+      let group = groups.get(draw.bounds);
+      if (!group) groups.set(draw.bounds, group = { bounds: draw.bounds, skinned: [], spokes: [] });
+      (draw.pipeline === 'skinned' ? group.skinned : group.spokes).push(draw);
     }
-    if (Array.isArray(rc.riders)) {
-      for (const r of rc.riders) {
-        if (r && r !== targetRider && r.sim && r.sim !== targetSim) others.push(r.sim);
+
+    const ox = Number.isFinite(fs?.origin?.[0]) ? fs.origin[0] : 0;
+    const oz = Number.isFinite(fs?.origin?.[1]) ? fs.origin[1] : 0;
+    const others = [...new Set([rc.ego, rc.focalRider, ...(Array.isArray(rc.riders) ? rc.riders : [])])]
+      .filter(other => other && other !== rider && other.sim?.position && !other._isTerraGhost);
+    let group = groups.get(state.drawBounds);
+    let isolated = false;
+    if (!group || group.skinned.length !== 2 || !state.bonesBuf) {
+      // Only learn an unclaimed bundle while it clearly belongs to the rider.
+      // Keep using that exact object when riders later occupy the same space.
+      const options = [];
+      for (const candidate of groups.values()) {
+        if (candidate.skinned.length !== 2) continue;
+        const world = boundsDistXZ(candidate.bounds, rider.sim, 0, 0);
+        const relative = boundsDistXZ(candidate.bounds, rider.sim, ox, oz);
+        const dist = Math.min(world, relative);
+        if (dist >= 0.85) continue;
+        const cx = relative < world ? ox : 0, cz = relative < world ? oz : 0;
+        let otherDistance = Infinity;
+        for (const other of others) {
+          otherDistance = Math.min(otherDistance, boundsDistXZ(candidate.bounds, other.sim, cx, cz));
+        }
+        if (dist + 0.10 < otherDistance) options.push({ candidate, isolated: otherDistance > 1.25 });
+      }
+      if (group?.skinned.length === 2) {
+        isolated = options.some(option => option.candidate === group && option.isolated);
+      } else {
+        if (options.length !== 1) return null;
+        [{ candidate: group, isolated }] = options;
       }
     }
 
-    const oxRaw = (fs && fs.origin && Number.isFinite(fs.origin[0])) ? fs.origin[0] : 0;
-    const ozRaw = (fs && fs.origin && Number.isFinite(fs.origin[1])) ? fs.origin[1] : 0;
-
-    let ox = 0, oz = 0;
-    if (oxRaw !== 0 || ozRaw !== 0) {
-      let worldHits = 0, relHits = 0;
-      for (let i = 0; i < draws.length; i++) {
-        const d = draws[i];
-        if (!d || (d.pipeline !== 'skinned' && d.pipeline !== 'spoke') || !d.bounds || d.bounds.length < 6) continue;
-        if (boundsDistXZ(d.bounds, targetSim, 0, 0) < 0.85) worldHits++;
-        if (boundsDistXZ(d.bounds, targetSim, oxRaw, ozRaw) < 0.85) relHits++;
-      }
-      if (relHits > worldHits) { ox = oxRaw; oz = ozRaw; }
+    let [bodyDraw, bikeDraw] = group.skinned;
+    // Native submits the body before the bike. Use the actual buffer role
+    // when the bind group was created while RunBike was active.
+    if (boundDrawBones(bikeDraw)?.label === 'rider_bones' ||
+        boundDrawBones(bodyDraw)?.label === 'bike_bones') {
+      [bodyDraw, bikeDraw] = [bikeDraw, bodyDraw];
     }
 
-    const defSkinned = [];
-    const defSpoke = [];
-    const tiedSkinned = [];
-    const tiedSpoke = [];
-
-    for (let i = 0; i < draws.length; i++) {
-      const d = draws[i];
-      if (!d || (d.pipeline !== 'skinned' && d.pipeline !== 'spoke') || !d.bounds || d.bounds.length < 6) continue;
-      const dTarget = boundsDistXZ(d.bounds, targetSim, ox, oz);
-      if (!(dTarget < 0.85)) continue;
-
-      let dOther = Infinity;
-      for (let j = 0; j < others.length; j++) {
-        const dist = boundsDistXZ(d.bounds, others[j], ox, oz);
-        if (dist < dOther) dOther = dist;
-      }
-
-      if (dTarget < dOther - 0.02) {
-        if (d.pipeline === 'skinned') defSkinned.push(d);
-        else defSpoke.push(d);
-      } else if (Math.abs(dTarget - dOther) <= 0.02) {
-        if (d.pipeline === 'skinned') tiedSkinned.push(d);
-        else tiedSpoke.push(d);
+    const boundBones = boundDrawBones(bodyDraw);
+    if (boundBones && boundBones.label !== 'rider_bones') return null;
+    let bones = boundBones ?? (state.drawBounds === group.bounds ? state.bonesBuf : null);
+    if (!bones && isolated) {
+      // Bind groups created before activation are opaque. Seed their buffer
+      // match only from a single nearby native write on an isolated rider.
+      const sim = rider.sim;
+      for (const [buffer, sample] of boneWrites) {
+        if (renderer.boneOwners.has(buffer) && renderer.boneOwners.get(buffer) !== rider) continue;
+        const x = sample.x + ox, z = sample.z + oz;
+        const near = p => p && Math.abs(sample.y - p.y) < 1.8 && Math.hypot(x - p.x, z - p.z) < 1.15;
+        if (!near(sim.position) && !near(sim.midPosition)) continue;
+        if (bones) { bones = null; break; }
+        bones = buffer;
       }
     }
+    if (bones && renderer.boneOwners.has(bones) && renderer.boneOwners.get(bones) !== rider) return null;
 
-    const skinned = defSkinned.length > 0 ? defSkinned : tiedSkinned.slice(0, 2);
-    const spokes  = defSpoke.length > 0   ? defSpoke   : tiedSpoke.slice(0, 1);
-    if (skinned.length === 0 && spokes.length === 0) return null;
-
-    let bodyDraw = skinned[0] || null;
-    let bikeDraw = skinned[1] || null;
-    if (bodyDraw && bikeDraw) {
-      const ic0 = bodyDraw.geometry && bodyDraw.geometry.indexCount;
-      const ic1 = bikeDraw.geometry && bikeDraw.geometry.indexCount;
-      if (ic0 === 10206 && ic1 !== 10206) {
-        const tmp = bodyDraw; bodyDraw = bikeDraw; bikeDraw = tmp;
-      }
+    renderer.boundsOwners.set(group.bounds, rider);
+    state.drawBounds = group.bounds;
+    state.bonesBuf = bones;
+    if (bones) {
+      renderer.boneOwners.set(bones, rider);
+      const sample = renderer.boneSamples.get(bones);
+      state.boneFloats = sample?.floats ?? (bones.size >= 1920 ? 480 : 352);
+      updateNativeLean(rider.sim, state, sample);
     }
-
-    const allSet = new Set([...skinned, ...spokes]);
-    const bikeOnlySet = new Set(spokes);
-    if (bikeDraw) bikeOnlySet.add(bikeDraw);
-    return { bodyDraw, bikeDraw, allSet, bikeOnlySet };
+    return {
+      bodyDraw,
+      allSet: new Set([...group.skinned, ...group.spokes]),
+      bikeOnlySet: new Set([bikeDraw, ...group.spokes]),
+    };
   }
 
   /* ── 7. Hook engine.render to Swap Rider Bike + Inject RunBike ────────────── */
@@ -3465,6 +3461,7 @@
     const origRender = eng.render;
     renderer.eng = eng;
     renderer.origRender = origRender;
+    installGpuHooks(eng.device?.gpu);
 
     eng.render = function (fs, rq) {
       if (cleaned || renderer.disabled) {
@@ -3480,10 +3477,6 @@
 
       const ox = Number.isFinite(fs.origin[0]) ? fs.origin[0] : 0;
       const oz = Number.isFinite(fs.origin[1]) ? fs.origin[1] : 0;
-      renderer.lastOriginX = ox;
-      renderer.lastOriginZ = oz;
-      renderer.hasOrigin = true;
-
       const dev = this.device;
       const gpu = dev && dev.gpu;
       const ctx = dev && dev.context;
@@ -3494,6 +3487,8 @@
       }
 
       installGpuHooks(gpu);
+      const boneWrites = renderer.frameBoneWrites;
+      renderer.frameBoneWrites = new Map();
       probeEngineDepthFormat(this);
 
       const targetRiders = getRunbikeRiders(rc);
@@ -3529,17 +3524,16 @@
           continue;
         }
 
-        const rDraws = draws ? findRiderDraws(draws, fs, rc, r) : null;
-        const useRealAvatar = Boolean(wantReal && st.bonesBuf && rDraws && rDraws.bodyDraw);
+        const rDraws = findRiderDraws(draws, fs, rc, r, st, boneWrites);
+        if (!rDraws) continue;
+        const useRealAvatar = wantReal && !!st.bonesBuf;
 
         if (buildRunbikeAndRunnerMesh(r, st, ox, oz, useRealAvatar)) {
           builtCount++;
           if (useRealAvatar) realCount++;
 
-          if (rDraws) {
-            const toHide = useRealAvatar ? rDraws.bikeOnlySet : rDraws.allSet;
-            for (const d of toHide) hideSet.add(d);
-          }
+          const toHide = useRealAvatar ? rDraws.bikeOnlySet : rDraws.allSet;
+          for (const d of toHide) hideSet.add(d);
 
           if (useRealAvatar && st.bonesBuf && gpu.queue) {
             const rawWB = renderer.origWriteBuffer || gpu.queue.writeBuffer;
