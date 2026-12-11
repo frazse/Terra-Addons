@@ -943,10 +943,32 @@ function isObcExcluded(options) {
   return ex.some((f) => f && f.name === OBC_MOCK_NAME);
 }
 
+const trainerControlChars = new Set([
+  '00002ad9-0000-1000-8000-00805f9b34fb', // FTMS control point
+  'a026e005-0a7d-4ab3-97fa-f1500f9feb8b', // Wahoo control
+  '6e40fec2-b5a3-f393-e0a9-e50e24dcca9e', // FE-C control
+]);
+
+function hasConnectedTrainer() {
+  const devices = window.__terraCore?.devices;
+  if (!devices) return false;
+  for (const device of devices.values()) {
+    if (!device.gatt?.connected) continue;
+    if (device.id === 'wifi-trainer-bridge') {
+      if (device.terraTrainerReady) return true;
+      continue;
+    }
+    // Terra populates the GATT tree after the native connection and subscriptions.
+    if (device.gatt.services?.some((service) =>
+      service.chars?.some((char) => trainerControlChars.has(String(char.uuid).toLowerCase())))) return true;
+  }
+  return false;
+}
+
 function shouldMockObc() {
-  if (!autoVirtualShift || mode !== 'ride' || !rideEnabled) return false;
+  if (stopped || !autoVirtualShift || curMode() !== 'ride' || !rideEnabled) return false;
   if (typeof window !== 'undefined' && window.__terraMode === 'row') return false;
-  return count() > 0;
+  return count() > 0 && hasConnectedTrainer();
 }
 
 function serveObcMock(settledCb) {

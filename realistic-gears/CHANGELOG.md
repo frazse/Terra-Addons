@@ -1,3 +1,9 @@
+## 1.3.2
+- Keep Biketerra gear writes from overriding the selected Realistic Gears ratio on Bluetooth and Wi-Fi trainers.
+
+## 1.3.1
+- Reset the HUD and trainer to the starting gear on every new ride.
+
 ## 1.3.0
 - Auto-switch to sequential ratio shifting (lowest to highest gear across your configured chainrings and cassette) when Zwift Click / Click v2 is connected without a Zwift Ride
 - Fix `isZwiftRideConnected()` mistakenly matching the virtual `Zwift Ride (OBC)` device (`zwift-ride-obc-mock`), allowing Click v2 `W`/`S` shifters to drive `realistic-gears` cleanly

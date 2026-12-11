@@ -1,3 +1,6 @@
+## 0.7.1
+- Wait for a connected Bluetooth or Wi-Fi trainer before offering the virtual OpenBikeControl shifter.
+
 ## 0.7.0
 - Add Zwift Click v2 dual-pod support (`0000fc82` & `00000001-19ca` services, plain `RideOn` handshake, `0x19` battery decode, and Click v2 Dual / Right-Only presets)
 - Add `LS1 / Click −` and `RS1 / Click +` modifier support: tap `−` to shift down, hold `−` for Camera (`A/B/Y/Z` orbit/tilt, D-pad zoom/orbit) and `hold − + press +` for `Group view (follow focal rider)`

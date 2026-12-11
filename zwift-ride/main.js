@@ -5,6 +5,10 @@ consoleUiEnabled = await terra.storage.get('consoleUiEnabled', true);
 autoVirtualShift = await terra.storage.get('autoVirtualShift', true);
 buildPanel();
 applyShare();
+// The trainer and controller can connect in either order, and the pairing
+// button may mount after both connections are ready.
+const obcPairTimer = setInterval(maybePairObcMock, 1000);
+terra.onCleanup(() => clearInterval(obcPairTimer));
 startAutoSelect();
 if (typeof scheduleConsoleUi === 'function') scheduleConsoleUi();
 terra.onCleanup(() => { terra.ble.setShared(false).catch(() => {}); });
