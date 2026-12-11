@@ -1,3 +1,6 @@
+## 0.4.2
+- Jump to the rider after a long relocation by default. Enable Teleport flyover to travel above the terrain instead.
+
 ## 0.4.1
 - Add Solo Drone for the current rider without activating Group Cam.
 - Aim Drone at the smoothed group center above the road and widen only when the group spreads out.

@@ -1,4 +1,4 @@
-/* group-spectate v0.4.1
+/* group-spectate v0.4.2
  * Focuses Biketerra's camera on the mean position of a group of riders instead of a single rider.
  * - Ctrl+click a group header in Biketerra's rider list (or pick a live <25m cluster in the Group Cam panel).
  * - Automatically keeps btApp.riderController.focalRider on a rider inside the spectated group so 3D models & LOD stay loaded.
@@ -17,6 +17,7 @@
     droneRouteShortcuts: true,
     droneSpeedShortcuts: true,
     droneAvoidObstacles: false,
+    droneTeleportFlyover: false,
     framingMode: 'auto',     // 'fixed' | 'auto'
     trackMode: 'cluster',    // 'cluster' | 'dom'
     clusterRadius: 25,
@@ -2205,6 +2206,103 @@
     ];
   }
 
+  function cameraFacingDot(a, b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  }
+
+  function turnCameraTowards(previous, facing, dt) {
+    const alignment = cameraFacingDot(previous, facing);
+    const halfTurn = Math.acos(clamp(Math.abs(alignment), 0, 1));
+    if (halfTurn < 0.002) return facing;
+    const t = Math.min(1 - Math.exp(-dt / 0.13), Math.PI * dt / (2 * halfTurn));
+    const a = Math.sin((1 - t) * halfTurn) / Math.sin(halfTurn);
+    const b = Math.sign(alignment || 1) * Math.sin(t * halfTurn) / Math.sin(halfTurn);
+    return facing.map((v, i) => previous[i] * a + v * b);
+  }
+
+  function flyoverGround(tiles, x, z) {
+    try {
+      if (!tiles.tileAt(x, z)) return NaN;
+      const height = tiles.heightAt(x, z);
+      return Number.isFinite(height) ? height : NaN;
+    } catch {
+      return NaN;
+    }
+  }
+
+  function advanceTeleportFlyover(frame, previous, flight, dt) {
+    const tiles = window.btApp?.tiles;
+    if (typeof tiles?.tileAt !== 'function' || typeof tiles?.heightAt !== 'function') return false;
+    const from = previous.position, goal = frame.goal;
+    const dx = goal.x - from.x, dz = goal.z - from.z;
+    const distance = Math.hypot(dx, dz);
+    const tx = distance > 0.01 ? dx / distance : 0;
+    const tz = distance > 0.01 ? dz / distance : 0;
+    let highest = flyoverGround(tiles, from.x, from.z);
+    const position = { ...from };
+    let waiting = !Number.isFinite(highest);
+
+    if (distance < 4) flight.landing = true;
+    const pace = flight.landing ? 25 : clamp(distance * 0.9, 25, flight.cruise);
+    flight.speed += (pace - flight.speed) * (1 - Math.exp(-dt / 0.8));
+
+    if (!waiting) {
+      // Inspect a wider corridor for altitude, then verify every actual
+      // movement step separately. Unknown terrain is a streaming boundary.
+      const lookAhead = Math.min(distance, 130);
+      for (let d = 10; d <= lookAhead; d += 10) {
+        const height = flyoverGround(tiles, from.x + tx * d, from.z + tz * d);
+        if (!Number.isFinite(height)) break;
+        highest = Math.max(highest, height);
+      }
+      if (from.y >= highest + 54.5) flight.departed = true;
+      const requested = flight.departed || flight.landing ? Math.min(distance, flight.speed * dt) : 0;
+      const samples = Math.ceil(requested / 2);
+      let advance = 0;
+      let stepGround = flyoverGround(tiles, from.x, from.z);
+      const clearance = flight.landing ? 0.65 : 1.5;
+      for (let i = 1; i <= samples; i++) {
+        const d = requested * i / samples;
+        const height = flyoverGround(tiles, from.x + tx * d, from.z + tz * d);
+        if (!Number.isFinite(height)) {
+          waiting = advance === 0;
+          break;
+        }
+        highest = Math.max(highest, height);
+        if (from.y < height + clearance) break;
+        stepGround = Math.max(stepGround, height);
+        advance = d;
+      }
+      position.x += tx * advance;
+      position.z += tz * advance;
+      const wantedY = flight.landing ? Math.max(goal.y, stepGround + clearance) : highest + 55;
+      position.y += clamp((wantedY - from.y) * dt * 2, -24 * dt, 32 * dt);
+      if (advance > 0) position.y = Math.max(position.y, stepGround + clearance);
+      if (flight.landing && distance - advance < 0.35) {
+        const groundAtGoal = flyoverGround(tiles, goal.x, goal.z);
+        const landingY = Math.max(goal.y, groundAtGoal + clearance);
+        if (Math.abs(position.y - landingY) < 0.35) {
+          frame.position = { ...goal, y: landingY };
+          return false;
+        }
+      }
+    }
+
+    flight.wait = waiting ? flight.wait + dt : 0;
+    if (flight.wait > 2.5) return false;
+    const pitch = Math.PI / 13;
+    const look = flight.landing || distance < 0.01 ? frame.goalFacing : cameraQuaternion([
+      -tz, 0, tx,
+      tx * Math.sin(pitch), Math.cos(pitch), tz * Math.sin(pitch),
+      -tx * Math.cos(pitch), Math.sin(pitch), -tz * Math.cos(pitch),
+    ]);
+    frame.position = position;
+    frame.facing = turnCameraTowards(previous.facing, look, dt);
+    frame.flyover = flight;
+    frame.moving = true;
+    return true;
+  }
+
   function glideCameraPose(pose, tracking) {
     const stamp = nowMs();
     const position = { ...pose.worldPosition };
@@ -2220,6 +2318,23 @@
     const dt = clamp((stamp - previous.stamp) / 1000, 0.001, 0.05);
     const jump = Math.hypot(position.x - previous.goal.x, position.y - previous.goal.y,
       position.z - previous.goal.z);
+    if (jump >= 250 || previous.flyover) {
+      if (tracking && S.droneTeleportFlyover === true && (S.cameraBehavior === 'drone' || soloDroneEnabled())) {
+        const flight = jump >= 250
+          ? { cruise: clamp(jump / 38, 35, 380), speed: 0, wait: 0, departed: false, landing: false }
+          : previous.flyover;
+        if (advanceTeleportFlyover(frame, previous, flight, dt)) {
+          return { worldPosition: frame.position, rotation: cameraAxes(frame.facing) };
+        }
+        if (frame.position !== position) {
+          frame.facing = turnCameraTowards(previous.facing, facing, dt);
+          frame.turning = true;
+          frame.moving = true;
+          return { worldPosition: frame.position, rotation: cameraAxes(frame.facing) };
+        }
+      }
+      return pose;
+    }
     const changedMode = tracking !== previous.tracking;
     const offset = changedMode || jump > Math.max(0.65, 32 * dt)
       ? { x: previous.position.x - position.x, y: previous.position.y - position.y,
@@ -2228,26 +2343,19 @@
     const distance = Math.hypot(offset.x, offset.y, offset.z);
     if (distance > 0.005) {
       // Carry a sudden displacement as an offset and let it decay while
-      // normal flight continues. Cap the correction even after a teleport.
+      // normal flight continues. Limit correction speed for ordinary transitions.
       const remaining = 1 - Math.min(1 - Math.exp(-dt / 0.32), 30 * dt / distance);
       frame.offset = { x: offset.x * remaining, y: offset.y * remaining, z: offset.z * remaining };
       frame.position = { x: position.x + frame.offset.x, y: position.y + frame.offset.y,
         z: position.z + frame.offset.z };
     }
 
-    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-    const rawTurn = 2 * Math.acos(clamp(Math.abs(dot(previous.goalFacing, facing)), 0, 1));
-    const alignment = dot(previous.facing, facing);
-    const halfTurn = Math.acos(clamp(Math.abs(alignment), 0, 1));
+    const rawTurn = 2 * Math.acos(clamp(Math.abs(cameraFacingDot(previous.goalFacing, facing)), 0, 1));
     let rotation = pose.rotation;
-    if (halfTurn > 0.002 && (changedMode || previous.turning || rawTurn > Math.max(0.09, 3 * dt))) {
-      // Rotate along the shortest arc, including 180-degree reframes.
-      const t = Math.min(1 - Math.exp(-dt / 0.13), Math.PI * dt / (2 * halfTurn));
-      const a = Math.sin((1 - t) * halfTurn) / Math.sin(halfTurn);
-      const b = Math.sign(alignment || 1) * Math.sin(t * halfTurn) / Math.sin(halfTurn);
-      frame.facing = facing.map((v, i) => previous.facing[i] * a + v * b);
-      frame.turning = true;
-      rotation = cameraAxes(frame.facing);
+    if (changedMode || previous.turning || rawTurn > Math.max(0.09, 3 * dt)) {
+      frame.facing = turnCameraTowards(previous.facing, facing, dt);
+      frame.turning = frame.facing !== facing;
+      if (frame.turning) rotation = cameraAxes(frame.facing);
     }
     frame.moving = distance > 0.005 || frame.turning;
     return { worldPosition: frame.position, rotation };
@@ -2488,6 +2596,12 @@
   speedShortcutBtn.textContent = 'Speed-based shortcuts';
   speedShortcutBtn.title = 'Cut bends less at low speeds. Turn off to always use the full shortcut.';
 
+  const teleportFlyoverBtn = document.createElement('button');
+  teleportFlyoverBtn.type = 'button';
+  teleportFlyoverBtn.className = 'gs-btn';
+  teleportFlyoverBtn.textContent = 'Teleport flyover';
+  teleportFlyoverBtn.title = 'Fly over the terrain after a long relocation. Turn off to jump to the rider.';
+
   const obstacleBtn = document.createElement('button');
   obstacleBtn.type = 'button';
   obstacleBtn.className = 'gs-btn';
@@ -2563,7 +2677,7 @@
     refreshClustersList();
   });
 
-  panel.append(head, hint, statusEl, egoPanelBtn, behaviorSeg, soloDroneBtn, shortcutBtn, speedShortcutBtn, obstacleBtn, framingSeg, trackSeg, gapRow, pullRow, slideRow, smoothRow, groupsWrap, stopBtn);
+  panel.append(head, hint, statusEl, egoPanelBtn, behaviorSeg, soloDroneBtn, shortcutBtn, speedShortcutBtn, teleportFlyoverBtn, obstacleBtn, framingSeg, trackSeg, gapRow, pullRow, slideRow, smoothRow, groupsWrap, stopBtn);
   document.body.append(panel);
 
   function findPeopleStatus() {
@@ -2723,6 +2837,7 @@
   soloDroneBtn.addEventListener('click', () => saveSetting('soloDrone', S.soloDrone !== true));
   shortcutBtn.addEventListener('click', () => saveSetting('droneRouteShortcuts', S.droneRouteShortcuts === false));
   speedShortcutBtn.addEventListener('click', () => saveSetting('droneSpeedShortcuts', S.droneSpeedShortcuts === false));
+  teleportFlyoverBtn.addEventListener('click', () => saveSetting('droneTeleportFlyover', S.droneTeleportFlyover !== true));
   obstacleBtn.addEventListener('click', () => saveSetting('droneAvoidObstacles', S.droneAvoidObstacles !== true));
   framingFixedBtn.addEventListener('click', () => saveSetting('framingMode', 'fixed'));
   framingAutoBtn.addEventListener('click', () => saveSetting('framingMode', 'auto'));
@@ -2810,6 +2925,10 @@
     speedShortcutBtn.style.display = (droneOn || soloOn) && shortcutsOn ? '' : 'none';
     speedShortcutBtn.classList.toggle('on', speedShortcutsOn);
     speedShortcutBtn.setAttribute('aria-pressed', String(speedShortcutsOn));
+    const flyoverOn = S.droneTeleportFlyover === true;
+    teleportFlyoverBtn.style.display = droneOn || soloOn ? '' : 'none';
+    teleportFlyoverBtn.classList.toggle('on', flyoverOn);
+    teleportFlyoverBtn.setAttribute('aria-pressed', String(flyoverOn));
     const avoidanceOn = S.droneAvoidObstacles === true;
     obstacleBtn.style.display = droneOn || soloOn ? '' : 'none';
     obstacleBtn.classList.toggle('on', avoidanceOn);

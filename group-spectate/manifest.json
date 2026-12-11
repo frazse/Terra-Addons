@@ -1,7 +1,7 @@
 {
   "id": "group-spectate",
   "name": "Group Spectate",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "category": "Camera",
   "description": "Focus Biketerra's camera on the mean position of a group. Toggle focal-anchored Group View from the pill next to Group Cam (or Zwift Ride LB + Right Power) to follow your/focal rider's pack, or Ctrl+click a group header / pick any live pack.",
   "matches": ["https://biketerra.com/ride*", "https://biketerra.com/spectate*"],
@@ -37,6 +37,13 @@
       "type": "checkbox",
       "default": true,
       "description": "Cut bends less at low speeds. Turn off to always use the full route shortcut."
+    },
+    {
+      "key": "droneTeleportFlyover",
+      "label": "Teleport flyover",
+      "type": "checkbox",
+      "default": false,
+      "description": "Fly over loaded terrain after a long Drone camera relocation. When off, jump to the rider."
     },
     {
       "key": "droneAvoidObstacles",
