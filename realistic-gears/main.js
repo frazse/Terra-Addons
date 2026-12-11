@@ -13,11 +13,13 @@ keyFrontUp: 'q',
 keyFrontDown: 'q'
   };
 
+  const DEFAULT_REAR_INDEX = 4;
+  let rideUrl = null;
+
   let state = {
     frontIdx: 1, // 46T
-    rearIdx: 4,  // 21T (ratio ~2.19)
+    rearIdx: DEFAULT_REAR_INDEX,  // 21T (ratio ~2.19)
 vsChar: null,
-isInternalWrite: false,
 isErgMode: false,
 ergText: '',
 nativeGearEl: null
@@ -49,14 +51,8 @@ nativeGearEl: null
       if (s.key_front_up) config.keyFrontUp = s.key_front_up.trim();
       if (s.key_front_down) config.keyFrontDown = s.key_front_down.trim();
 
-      const savedGear = await terra.storage.get('last_gear', null);
-      if (savedGear) {
-        state.frontIdx = Math.min(config.front.length - 1, Math.max(0, savedGear.frontIdx ?? 1));
-        state.rearIdx = Math.min(config.rear.length - 1, Math.max(0, savedGear.rearIdx ?? 4));
-      } else {
-        state.frontIdx = config.front.length - 1;
-        state.rearIdx = Math.floor(config.rear.length / 2);
-      }
+      state.frontIdx = Math.min(config.front.length - 1, state.frontIdx);
+      state.rearIdx = Math.min(config.rear.length - 1, state.rearIdx);
     } catch (e) {
       terra.log('Error loading settings:', e.message || e);
     }
@@ -283,7 +279,16 @@ nativeGearEl: null
     '00000001-19ca-4651-86e5-fa29dcdd09d1'
   ];
   const ZWIFT_VS_RX_CHAR = '00000003-19ca-4651-86e5-fa29dcdd09d1';
+  const FTMS_SERVICE = '00001826-0000-1000-8000-00805f9b34fb';
+  const CPS_SERVICE = '00001818-0000-1000-8000-00805f9b34fb';
   const core = window.__terraCore;
+
+  function isControllerDevice(dev) {
+    if (!dev) return false;
+    if (dev.id === 'zwift-ride-obc-mock') return true;
+    const name = String(dev.name || '');
+    return /\bzwift\s*(ride|click|play)\b/i.test(name) || /\bobc\b/i.test(name);
+  }
 
   function encodeVarint(val) {
     const bytes = [];
@@ -309,51 +314,61 @@ nativeGearEl: null
     return Array.from(u8).map(b => b.toString(16).padStart(2, '0')).join(' ');
   }
 
+  function isGearPacket(value) {
+    const bytes = ArrayBuffer.isView(value)
+      ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+      : value instanceof ArrayBuffer ? new Uint8Array(value) : value;
+    return bytes?.length >= 6 && bytes[0] === 0x04 && bytes[1] === 0x2a;
+  }
+
+  const hookedCharacteristics = new WeakSet();
+
   function hookVsCharacteristic(chr, devName = 'Trainer') {
-    if (!chr) return;
     state.vsChar = chr;
-    if (chr.__terraVsHooked) return;
-
-    const targets = [chr];
-    const proto = Object.getPrototypeOf(chr);
-    if (proto && proto !== Object.prototype && !proto.__terraVsProtoHooked) {
-      targets.push(proto);
-      proto.__terraVsProtoHooked = true;
+    if (!hookedCharacteristics.has(chr)) {
+      hookedCharacteristics.add(chr);
+      for (const method of ['writeValue', 'writeValueWithResponse', 'writeValueWithoutResponse']) {
+        const original = chr[method];
+        if (typeof original !== 'function') continue;
+        const wrapped = function (value, ...rest) {
+          if (rideUrl && !state.isErgMode && isGearPacket(value)) value = buildNativeGearPacket();
+          return original.call(this, value, ...rest);
+        };
+        chr[method] = wrapped;
+        terra.onCleanup(() => {
+          if (chr[method] === wrapped) chr[method] = original;
+        });
+      }
+      terra.log(`Bound Native Hardware Virtual Shifting (00000003-19ca) on ${devName}`);
     }
+    pushImmediateFtmsShift();
+  }
 
-    for (const obj of targets) {
-      for (const m of ['writeValue', 'writeValueWithResponse', 'writeValueWithoutResponse']) {
-        if (typeof obj[m] === 'function') {
-          const origW = obj[m];
-          obj[m] = async function (val, ...rest) {
-            try {
-              const uuid = String(this.uuid || '').toLowerCase();
-              if (uuid.includes('00000003-19ca')) {
-                state.vsChar = this;
-                if (!state.isInternalWrite) {
-                  const u8 = val instanceof ArrayBuffer
-                  ? new Uint8Array(val)
-                  : ArrayBuffer.isView(val)
-                  ? new Uint8Array(val.buffer, val.byteOffset, val.byteLength)
-                  : null;
-                  if (u8 && u8.byteLength >= 6 && u8[0] === 0x04 && u8[1] === 0x2a) {
-                    const overridePkt = buildNativeGearPacket();
-                    return await origW.call(this, overridePkt, ...rest);
-                  }
-                }
-              }
-            } catch (e) {
-              terra.log('VS write hook error:', e.message || e);
-            }
-            return await origW.call(this, val, ...rest);
-          };
+  function hookNativeGearWrites() {
+    // Terra's native BLE bridge can write directly to Rust without calling the
+    // JavaScript characteristic methods.
+    const native = window.native;
+    if (typeof native?.invoke !== 'function') return;
+    const original = native.invoke;
+    const wrapped = function (cmd, args, ...rest) {
+      if (rideUrl && !state.isErgMode &&
+          (cmd === 'write_value' || cmd === 'write_value_without_response') &&
+          String(args?.characteristicUuid).toLowerCase() === ZWIFT_VS_RX_CHAR &&
+          isGearPacket(args.value)) {
+        const dev = core?.devices?.get(args.deviceId);
+        if (dev?.gatt?.connected && !isControllerDevice(dev) &&
+            (dev === state.vsChar?.service?.device || dev.id === 'wifi-trainer-bridge' ||
+             dev.gatt.services?.some((service) =>
+               [FTMS_SERVICE, CPS_SERVICE].includes(String(service.uuid).toLowerCase())))) {
+          args = { ...args, value: buildNativeGearPacket() };
         }
       }
-    }
-
-    chr.__terraVsHooked = true;
-    terra.log(`Bound Native Hardware Virtual Shifting (00000003-19ca) on ${devName}`);
-    pushImmediateFtmsShift();
+      return original.call(this, cmd, args, ...rest);
+    };
+    native.invoke = wrapped;
+    terra.onCleanup(() => {
+      if (native.invoke === wrapped) native.invoke = original;
+    });
   }
 
   // --- 1B. DIRECT ZWIFT RIDE CONTROLLER SHIFTER INTERCEPTOR ---
@@ -464,19 +479,36 @@ nativeGearEl: null
 
   async function scanAndBindDevices() {
     if (!core || !core.devices) return;
+    const boundDevice = state.vsChar?.service?.device;
+    if (boundDevice?.gatt && (!boundDevice.gatt.connected || boundDevice.terraTrainerReady === false)) {
+      state.vsChar = null;
+    }
     for (const dev of core.devices.values()) {
       const name = (dev.name || '').toUpperCase();
-      if (name.includes('ZWIFT RIDE')) {
+      if (dev.id !== 'zwift-ride-obc-mock' && name.includes('ZWIFT RIDE')) {
         hookZwiftRideDevice(dev);
         continue;
       }
-      if (dev.gatt && dev.gatt.connected && !state.vsChar) {
+      if (isControllerDevice(dev)) {
+        continue;
+      }
+      if (dev.gatt?.connected && dev.terraTrainerReady !== false && !state.vsChar) {
+        let isTrainer = false;
+        try {
+          const primary = await dev.gatt.getPrimaryServices();
+          isTrainer = Array.isArray(primary) && primary.some((s) => {
+            const u = String(s.uuid || '').toLowerCase();
+            return u === FTMS_SERVICE || u === CPS_SERVICE;
+          });
+        } catch (_) {}
+        if (!isTrainer) continue;
+
         for (const sUuid of ZWIFT_VS_SERVICES) {
           try {
             const svc = await dev.gatt.getPrimaryService(sUuid);
             if (svc) {
               const chr = await svc.getCharacteristic(ZWIFT_VS_RX_CHAR);
-              if (chr) {
+              if (chr && !state.vsChar && dev.gatt.connected && dev.terraTrainerReady !== false) {
                 hookVsCharacteristic(chr, dev.name || dev.id);
                 break;
               }
@@ -508,31 +540,26 @@ nativeGearEl: null
   }
 
   async function pushImmediateFtmsShift() {
+    if (!rideUrl || state.isErgMode) return;
     if (!state.vsChar) {
+      // Binding sends the current gear once the trainer is available.
       await scanAndBindDevices();
-    }
-    if (!state.vsChar) {
-      terra.log('Shift queued (waiting for trainer 00000003-19ca connection)');
       return;
     }
+    if (state.vsChar.service?.device?.terraTrainerReady === false) return;
 
     const pkt = buildNativeGearPacket();
     const f = config.front[state.frontIdx] || 46;
     const r = config.rear[state.rearIdx] || 21;
     terra.log(`-> Native Gear Write [${bytesToHex(pkt)}] (${f}x${r}T = ${(f / r).toFixed(3)}x)`);
 
-    state.isInternalWrite = true;
     try {
       const writeFn = state.vsChar.writeValueWithoutResponse || state.vsChar.writeValue;
       await writeFn.call(state.vsChar, pkt);
     } catch (e) {
       terra.log('Native gear write error:', e.message || e);
-    } finally {
-      state.isInternalWrite = false;
     }
   }
-
-  installFtmsInterceptor();
 
   // --- 2. FRONT & REAR DERAILLEUR SHIFT LOGIC ---
   function applyGearChange(newFrontIdx, newRearIdx, source = 'manual') {
@@ -547,9 +574,12 @@ nativeGearEl: null
     state.frontIdx = clampedFront;
     state.rearIdx = clampedRear;
 
-    pushImmediateFtmsShift();
+    syncGear(source);
+    return true;
+  }
 
-    terra.storage.set('last_gear', { frontIdx: state.frontIdx, rearIdx: state.rearIdx }).catch(() => {});
+  function syncGear(source) {
+    pushImmediateFtmsShift();
     const fTeeth = config.front[state.frontIdx];
     const rTeeth = config.rear[state.rearIdx];
     const ratio = Number((fTeeth / rTeeth).toFixed(2));
@@ -568,7 +598,6 @@ nativeGearEl: null
     });
 
     updateHud();
-    return true;
   }
 
   function shiftRear(dir, source = 'rear') {
@@ -1027,35 +1056,27 @@ nativeGearEl: null
     }
 
     function checkRouteAndMount() {
-      if (location.pathname.includes('/ride')) {
+      if (location.pathname.startsWith('/ride')) {
+        const url = location.pathname + location.search;
+        if (url !== rideUrl) {
+          rideUrl = url;
+          state.frontIdx = config.front.length - 1;
+          state.rearIdx = Math.min(config.rear.length - 1, DEFAULT_REAR_INDEX);
+          syncGear('init');
+        }
         buildHud();
         scanBiketerraDom();
-      } else if (hudEl) {
-        hudEl.remove();
+      } else {
+        rideUrl = null;
+        if (hudEl) hudEl.remove();
         hudEl = null;
       }
     }
 
     await loadSettings();
+    hookNativeGearWrites();
     checkRouteAndMount();
-
-    // Publish the initial gear state so listeners can learn the current 2x12 position right away
-    // (e.g. karoo-bridge, which forwards gears to an external bike computer). Same shape as shift events.
-    {
-      const fTeeth = config.front[state.frontIdx];
-      const rTeeth = config.rear[state.rearIdx];
-      terra.bus.emit('realistic-gears:changed', {
-        frontIndex: state.frontIdx + 1,
-        frontTotal: config.front.length,
-        frontTeeth: fTeeth,
-        rearIndex: state.rearIdx + 1,
-        rearTotal: config.rear.length,
-        rearTeeth: rTeeth,
-        ratio: Number((fTeeth / rTeeth).toFixed(2)),
-        source: 'init'
-      });
-      terra.log(`Init gear state published: ${state.frontIdx + 1}-${state.rearIdx + 1} (${fTeeth}x${rTeeth}T)`);
-    }
+    installFtmsInterceptor();
 
     const domObserver = new MutationObserver((mutations) => {
       if (!location.pathname.includes('/ride')) return;

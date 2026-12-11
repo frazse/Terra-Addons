@@ -1,3 +1,9 @@
+## 1.3.2
+- Keep Biketerra gear writes from overriding the selected Realistic Gears ratio on Bluetooth and Wi-Fi trainers.
+
+## 1.3.1
+- Reset the HUD and trainer to the starting gear on every new ride.
+
 ## 1.2.2
 - Move FD up/down buttons to the left side and RD up/down buttons to the right side of the gear HUD, reducing vertical height in `.road-middle`
 
