@@ -1,3 +1,25 @@
+## 0.4.1
+- Add Solo Drone for the current rider without activating Group Cam.
+- Aim Drone at the smoothed group center above the road and widen only when the group spreads out.
+- Match native drag and scroll direction in route flight and keep the chosen zoom for a compact group.
+- In Group Around Me, include riders within the selected radius of the current rider who share the same path ID.
+- Toggle between speed-based route shortcuts and the original full-strength shortcuts.
+- Scale route shortcuts with rider speed, from following the road at 8 km/h to the full shortcut at 36 km/h.
+- Keep close zoom tight at riding speed in Solo Drone and groups with one rider.
+- Glide across sudden camera position and angle changes during in-ride transitions.
+- Keep taking route shortcuts after a manual rear orbit and ease back to the chosen rear view on the straight.
+- Keep Group Drone Auto framing tighter by accounting for the space already created by follow lag.
+- Adjust Drone height directly with vertical drag when Route shortcuts are enabled.
+- Keep the chosen Group Drone viewing angle relative to the road, so a rear view follows bends.
+- Fit Group Drone Auto framing to the riders on screen, with manual camera input taking priority.
+- Allow Solo Drone to zoom closer than the normal camera, including on route shortcuts.
+- Hold the current camera distance while dragging in Drone Auto framing.
+- Apply group pull-back when Drone route flight starts and near route endpoints.
+- Keep wheel zoom horizontal in both Drone modes. Drag vertically to change the camera height.
+- Check for nearby buildings, streetlights, and tall vegetation along the camera’s flight path and dodge sideways or shorten the move. Climb gradually when the terrain rises.
+- Temporarily fly closer to the rider when an obstacle blocks the requested framing, then ease back out when clear.
+- Follow the edge of a blocking building around turns, with smaller sideways detours for other obstacles.
+
 ## 0.4.0
 - Bank on lateral acceleration during Drone route flight, with less bank at lower rider speeds and a level horizon when flying straight.
 - Allow manual orbit, tilt, and zoom while flying the simplified route.

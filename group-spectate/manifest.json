@@ -1,7 +1,7 @@
 {
   "id": "group-spectate",
   "name": "Group Spectate",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "category": "Camera",
   "description": "Focus Biketerra's camera on the mean position of a group. Toggle focal-anchored Group View from the pill next to Group Cam (or Zwift Ride LB + Right Power) to follow your/focal rider's pack, or Ctrl+click a group header / pick any live pack.",
   "matches": ["https://biketerra.com/ride*", "https://biketerra.com/spectate*"],
@@ -18,11 +18,32 @@
       "description": "native = original group camera; drone = ease the camera through movement while keeping the group in view."
     },
     {
+      "key": "soloDrone",
+      "label": "Solo Drone",
+      "type": "checkbox",
+      "default": false,
+      "description": "Use the drone to follow the current rider while Group Cam is inactive."
+    },
+    {
       "key": "droneRouteShortcuts",
       "label": "Drone route shortcuts",
       "type": "checkbox",
       "default": true,
       "description": "Use route geometry to take straight shortcuts through bends while keeping the group in view."
+    },
+    {
+      "key": "droneSpeedShortcuts",
+      "label": "Speed-based shortcuts",
+      "type": "checkbox",
+      "default": true,
+      "description": "Cut bends less at low speeds. Turn off to always use the full route shortcut."
+    },
+    {
+      "key": "droneAvoidObstacles",
+      "label": "Drone obstacle avoidance",
+      "type": "checkbox",
+      "default": false,
+      "description": "Dodge nearby objects or shorten the camera move, and ease upward over rising terrain."
     },
     {
       "key": "framingMode",
@@ -45,7 +66,7 @@
       "label": "Cluster radius (m)",
       "type": "number",
       "default": 25,
-      "description": "Distance threshold in meters for auto-detecting groups and dynamic cluster tracking."
+      "description": "Radius around the current rider on the same path for Group Around Me, and maximum gap for normal pack clustering."
     },
     {
       "key": "pullBackFactor",
