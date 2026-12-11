@@ -1,3 +1,10 @@
+## 0.4.0
+- Bank on lateral acceleration during Drone route flight, with less bank at lower rider speeds and a level horizon when flying straight.
+- Allow manual orbit, tilt, and zoom while flying the simplified route.
+- Fly the Drone along simplified route lines with rounded corners while independently aiming at the group. Turn off Route shortcuts to use the original banked follow path.
+- Keep groups on a single rider path ID, even where opposite directions overlap.
+- Add Native and Drone camera behaviors in Group Cam. Drone holds its world position briefly at corners while panning toward the group, then eases back into the follow position.
+
 ## 0.3.0
 - Added a compact icon + live group count pill to the left of `Group Cam` in `.people-status` (and a toggle inside the Group Cam popover)
 - Focal-anchored Group View always follows the pack around the current ego/focalRider (never switches focalRider away when other riders attack or drop)
