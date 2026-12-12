@@ -13,6 +13,8 @@
 
   const DEFAULTS = {
     cameraBehavior: 'native',
+    focalRiderOutline: false,
+    focalOutlineColor: DEFAULT_FOCAL_OUTLINE_COLOR,
     soloDrone: false,
     droneRouteShortcuts: true,
     droneSpeedShortcuts: true,
@@ -50,6 +52,7 @@
     terra.settings.onChange(async () => {
       try {
         S = Object.assign({}, DEFAULTS, await terra.settings.all());
+        if (!S.focalRiderOutline) focalOutline.release();
         syncUi();
       } catch {}
     });
@@ -1032,6 +1035,10 @@
     return !state.active && !state.exiting && S.soloDrone === true;
   }
 
+  function focalOutlineEnabled() {
+    return S.focalRiderOutline === true && (state.active || soloDroneEnabled());
+  }
+
   function soloDroneGroup(rc) {
     const rider = rc?.focalRider || rc?.ego;
     const pos = rider?.sim?.midPosition;
@@ -1948,6 +1955,17 @@
     if (position.y < floor) position.y = floor;
   }
 
+  function smoothDroneAimHeight(drone, focal, height, dt) {
+    const previous = drone.verticalAim;
+    const relocated = previous && Math.hypot(focal.x - previous.x, focal.z - previous.z) >= 250;
+    // The optical axis magnifies small rider elevation changes in close shots.
+    // Filter the aim independently of the flight path and snap on relocation.
+    const y = !previous || relocated ? height
+      : previous.y + (height - previous.y) * (1 - Math.exp(-dt / 0.12));
+    drone.verticalAim = { x: focal.x, z: focal.z, y };
+    return y;
+  }
+
   function computeCameraPose(origWp, rotation, grp, projection) {
     const dt = computeFrameDt();
     const [bx, by, bz] = [rotation[6], rotation[7], rotation[8]];
@@ -2092,7 +2110,10 @@
       const nativeFocusDistance = (origWp.x - focal.x) * bx +
         (origWp.y - focal.y) * by + (origWp.z - focal.z) * bz;
       drone.aimHeight ??= clamp(origWp.y - by * nativeFocusDistance - focal.y, 0.95, 2.4);
-      aimY = focal.y + clamp(aim.y - focal.y, -0.35, 0.6) + drone.aimHeight;
+      const wantedAimY = focal.y + clamp(aim.y - focal.y, -0.35, 0.6) + drone.aimHeight;
+      aimY = smoothDroneAimHeight(drone, focal, wantedAimY, dt);
+    } else {
+      drone.verticalAim = null;
     }
     if (screenFraming && aim) {
       const dx = framingTarget.x - grp.focalPos.x, dz = framingTarget.z - grp.focalPos.z;
@@ -2424,6 +2445,7 @@
     const dt = clamp((stamp - previous.stamp) / 1000, 0.001, 0.05);
     const jump = Math.hypot(position.x - previous.goal.x, position.y - previous.goal.y,
       position.z - previous.goal.z);
+    if (jump >= 250) frame.relocated = true;
     if (jump >= 250 || previous.flyover) {
       if (tracking && S.droneTeleportFlyover === true && (S.cameraBehavior === 'drone' || soloDroneEnabled())) {
         const flight = jump >= 250
@@ -2467,18 +2489,33 @@
     return { worldPosition: frame.position, rotation };
   }
 
+  function applyDroneLensClearance(pose, tiles, near, projection, frame, previous) {
+    // Keep the rendered clearance out of the glide's goal and velocity history.
+    // Nearby terrain can change abruptly, especially as tiles finish loading.
+    const position = { ...pose.worldPosition };
+    clearDroneGround(position, tiles, pose.rotation, near, projection);
+    const dt = clamp((frame.stamp - (previous?.stamp ?? frame.stamp)) / 1000, 0, 0.1);
+    const previousLift = !frame.relocated ? (previous?.lensLift ?? 0) : 0;
+    const requiredLift = position.y - pose.worldPosition.y;
+    frame.lensLift = Math.max(requiredLift, previousLift * Math.exp(-dt / 0.28));
+    if (requiredLift === 0 && frame.lensLift < 0.001) return pose;
+    position.y = pose.worldPosition.y + frame.lensLift;
+    return { ...pose, worldPosition: position };
+  }
+
   function trackedCameraPose(worldPosition, rotation, cam, near = cam?.near) {
     const tracking = cameraTrackingActive();
     const grp = tracking ? resolveCameraGroup() : undefined;
     const projection = droneScreenProjection(cam);
     const pose = grp === undefined ? { worldPosition, rotation }
       : computeCameraPose(worldPosition, rotation, grp, projection);
+    const previous = state.cameraGlide;
     const result = glideCameraPose(pose, tracking && grp !== undefined);
     const tiles = window.btApp?.tiles;
     if (grp && (grp.solo || S.cameraBehavior === 'drone') &&
         droneTerrainAvailable(tiles, grp.routeRider?.sim)) {
       // The final glide can take a line between two otherwise safe poses.
-      clearDroneGround(result.worldPosition, tiles, result.rotation, near, projection);
+      return applyDroneLensClearance(result, tiles, near, projection, state.cameraGlide, previous);
     }
     return result;
   }
@@ -2514,6 +2551,8 @@
     log('hooked btApp.camera.update');
   }
 
+  const focalOutline = createFocalOutline(log);
+
   function installCameraHook(eng) {
     if (cleanedUp || !eng || typeof eng.render !== 'function' || hookedEng === eng) return;
     if (hookedEng && prevRender && hookedEng.render === wrappedRender) {
@@ -2526,6 +2565,10 @@
       if (cleanedUp) {
         return prevRender.call(this, fs, rq);
       }
+      const renderScene = () => prevRender.call(this, fs, rq);
+      const renderWithOutline = () => focalOutlineEnabled()
+        ? focalOutline.render(this, fs, rq, window.btApp?.riderController, renderScene, S.focalOutlineColor)
+        : renderScene();
       state.hideFocalRider = !!(fs && fs.rig && fs.rig.hideFocalRider);
       const cam = fs && fs.camera;
       if (cam && hookedCam !== cam) {
@@ -2538,7 +2581,7 @@
       if (alreadyShifted || (!cameraTrackingActive() && !state.cameraGlide?.moving && !state.cameraGlide?.tracking) || state.hideFocalRider || !cam || typeof cam.update !== 'function' || !cam.view) {
         inEngineRender = true;
         try {
-          return prevRender.call(this, fs, rq);
+          return renderWithOutline();
         } finally {
           inEngineRender = false;
         }
@@ -2562,18 +2605,18 @@
 
       inEngineRender = true;
       try {
-        cam.update({
-          ...pose,
-          fov: cam.fov,
-          aspect: cam.aspect,
-          near: cam.near,
-          far: cam.far,
-          zoom: cam.zoom,
-          origin: fs.origin,
-        });
-        return prevRender.call(this, fs, rq);
-      } catch (e) {
-        return prevRender.call(this, fs, rq);
+        try {
+          cam.update({
+            ...pose,
+            fov: cam.fov,
+            aspect: cam.aspect,
+            near: cam.near,
+            far: cam.far,
+            zoom: cam.zoom,
+            origin: fs.origin,
+          });
+        } catch {}
+        return renderWithOutline();
       } finally {
         try { cam.update(origState); } catch {}
         inEngineRender = false;
@@ -2791,7 +2834,11 @@
     refreshClustersList();
   });
 
-  panel.append(head, hint, statusEl, egoPanelBtn, behaviorSeg, soloDroneBtn, shortcutBtn, speedShortcutBtn, teleportFlyoverBtn, obstacleBtn, framingSeg, trackSeg, gapRow, pullRow, slideRow, smoothRow, groupsWrap, stopBtn);
+  const outlineStatus = document.createElement('div');
+  outlineStatus.className = 'gs-hint';
+  outlineStatus.hidden = true;
+
+  panel.append(head, hint, statusEl, outlineStatus, egoPanelBtn, behaviorSeg, soloDroneBtn, shortcutBtn, speedShortcutBtn, teleportFlyoverBtn, obstacleBtn, framingSeg, trackSeg, gapRow, pullRow, slideRow, smoothRow, groupsWrap, stopBtn);
   document.body.append(panel);
 
   function findPeopleStatus() {
@@ -2988,7 +3035,17 @@
     return ridersWithinRadius(entries, anchor, radius).length;
   }
 
+  function updateOutlineStatus() {
+    if (outlineStatus.hidden) return;
+    const detail = focalOutlineEnabled() ? focalOutline.status : 'Waiting for Group Cam or Solo Drone';
+    const status = 'Focal outline · ' + detail;
+    if (outlineStatus.textContent !== status) outlineStatus.textContent = status;
+  }
+
   function syncUi() {
+    outlineStatus.hidden = S.focalRiderOutline !== true;
+    updateOutlineStatus();
+
     const rc = window.btApp && window.btApp.riderController;
     const isFocalMode = state.active && state.anchorMode === 'focal';
     const isPackMode = state.active && state.anchorMode === 'pack';
@@ -3143,6 +3200,8 @@
   syncUi();
 
   const watchTimer = setInterval(() => {
+    if (panel.classList.contains('open')) updateOutlineStatus();
+
     ensureChipMounted();
     if (document.body.classList.contains('gs-ctrl-held')) {
       markDetectedHeaders();
@@ -3202,6 +3261,7 @@
 
   terra.onCleanup(() => {
     cleanedUp = true;
+    focalOutline.release();
     state.active = false;
     state.exiting = false;
     state.lastFocalRider = null;

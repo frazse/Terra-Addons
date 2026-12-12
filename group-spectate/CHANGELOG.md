@@ -1,3 +1,23 @@
+## 0.4.9
+- Show the focal rider outline only while Group Cam or Solo Drone is active.
+
+## 0.4.8
+- Add a color picker for the focal rider outline.
+
+## 0.4.7
+- Match the rider the same way as RunBike and support Biketerra’s dedicated rider vertex and index buffers.
+
+## 0.4.6
+- Show the focal outline render status in the Group Cam panel when the outline is enabled.
+
+## 0.4.5
+- Show the focal outline when the renderer supplies a different number of rider draws or origin-relative bounds. Make the outline easier to see.
+
+## 0.4.4
+- Add an optional gold outline around your rider or the rider currently being watched.
+- Smooth small changes in the Drone’s vertical aim to reduce image vibration in close shots.
+- Ease the Drone back down after clearing terrain and keep terrain corrections from triggering abrupt flight adjustments.
+
 ## 0.4.3
 - Smooth Drone travel speed through tight shortcut bends and keep the banked follow camera moving on descents.
 - Keep Drone motion steady as riders join or leave, and maintain ground clearance on normal routes.

@@ -1,14 +1,27 @@
 {
   "id": "group-spectate",
   "name": "Group Spectate",
-  "version": "0.4.3",
+  "version": "0.4.9",
   "category": "Camera",
   "description": "Focus Biketerra's camera on the mean position of a group. Toggle focal-anchored Group View from the pill next to Group Cam (or Zwift Ride LB + Right Power) to follow your/focal rider's pack, or Ctrl+click a group header / pick any live pack.",
   "matches": ["https://biketerra.com/ride*", "https://biketerra.com/spectate*"],
-  "js": ["main.js"],
+  "js": ["focal-outline.js", "main.js"],
   "css": ["style.css"],
   "enabled": true,
   "settings": [
+    {
+      "key": "focalRiderOutline",
+      "label": "Focal rider outline",
+      "type": "checkbox",
+      "default": false,
+      "description": "Draw an outline around your rider or the rider being watched while Group Cam or Solo Drone is active."
+    },
+    {
+      "key": "focalOutlineColor",
+      "label": "Focal outline color",
+      "type": "color",
+      "default": "#ffad42"
+    },
     {
       "key": "cameraBehavior",
       "label": "Camera behavior",
