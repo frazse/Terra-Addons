@@ -427,6 +427,7 @@ function updateSuspension(pose, type, crankAngle) {
   Object.assign(s.debug,{swing,rocker,shock:Math.hypot(...sub(shockEye,links.shockFront))});
 }
 
+const STEER = {gain:2, max:35*Math.PI/180};
 const roadBikeCrankAngle = crank => -(crank.rotation.x+Math.PI/2);
 
 function updateCustomBike(pose) {
@@ -454,7 +455,18 @@ function updateCustomBike(pose) {
     pedal.quaternion.set([Math.sin(-angle/2),0,0,Math.cos(-angle/2)]);
     pedal.eulerDirty = false;
   }
-  if (type !== 'Terra.Recumbent') updateSuspension(pose,MTB_BY_RIG.get(type),angle);
+  if (type !== 'Terra.Recumbent') {
+    // The game writes the steer angle to Bike.Wheel's euler Y. The stock bone
+    // has that axis along the head tube, pointing down toward the axle; ours
+    // is unrotated, so turn about our own steering axis the same way.
+    const steer = bike.bones[JOINT.steer], down = mtbGeometry(MTB_BY_RIG.get(type)).down;
+    // Exaggerated (x2, capped at 35 deg) so the bars read clearly in bends.
+    const raw = Number.isFinite(steer.rotation.y) ? steer.rotation.y : 0;
+    const half = Math.max(-STEER.max,Math.min(STEER.max,raw*STEER.gain))/2;
+    steer.quaternion.set([down[0]*Math.sin(half),down[1]*Math.sin(half),down[2]*Math.sin(half),Math.cos(half)]);
+    steer.eulerDirty = false;
+    updateSuspension(pose,MTB_BY_RIG.get(type),angle);
+  }
   const root = bike.bones[JOINT.frame].parent;
   (root ?? bike.bones[JOINT.frame]).updateMatrixWorld();
   bike.update();

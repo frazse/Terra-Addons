@@ -1,3 +1,7 @@
+## 0.1.21
+- Turn the mountain-bike handlebars, fork and front wheel about the real head-tube axis, in the same direction as the road bike. The turn is exaggerated 2× (capped at 35°) so it reads clearly in bends, and the hands stay on the grips.
+- Replace the rocker's through-axle at the seatstays with a short bolt on each side, so nothing crosses between the seatstays.
+
 ## 0.1.19
 - First release. Choose a bike for your rider in your Terra window: Road, Hardtail MTB, Full-suspension MTB, Gravel or Recumbent.
 - Hardtail modelled on the Canyon Exceed CFR, and full-suspension on the Canyon Lux World Cup CFR. Both use the stock crank timing, pedals and saddle, including the saddle's brake light.
