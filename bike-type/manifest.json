@@ -1,0 +1,19 @@
+{
+  "id": "bike-type",
+  "name": "Bike Type",
+  "version": "0.1.19",
+  "description": "Choose a bike model for your rider in Terra.",
+  "matches": ["https://biketerra.com/ride*"],
+  "js": ["models.js", "pose.js", "main.js"],
+  "enabled": true,
+  "settings": [
+    {
+      "key": "bike",
+      "label": "Bike type",
+      "type": "select",
+      "default": "Road",
+      "options": ["Road", "Hardtail MTB", "Full-suspension MTB", "Gravel", "Recumbent"],
+      "description": "Changes your rider’s bike in your Terra window."
+    }
+  ]
+}
