@@ -72,7 +72,22 @@ function meshBuilder() {
     }
     for (const index of source.indices) mesh.indices.push(start+index);
   }
-  return { mesh, tube, torus, paste };
+  // Two-sided surface through a grid of points (rows x columns).
+  function sheet(rows, material, joint = JOINT.frame) {
+    for (const flip of [1,-1]) {
+      const start = mesh.positions.length / 3, cols = rows[0].length;
+      rows.forEach((row,i) => row.forEach((p,k) => {
+        const du = sub(rows[Math.min(i+1,rows.length-1)][k],rows[Math.max(i-1,0)][k]);
+        const dv = sub(row[Math.min(k+1,cols-1)],row[Math.max(k-1,0)]);
+        vertex(p,mul(unit(cross(dv,du)),flip),material,joint);
+      }));
+      for (let i = 0; i < rows.length-1; i++) for (let k = 0; k < cols-1; k++) {
+        const a = start+i*cols+k, b = a+1, c = a+cols, d = c+1;
+        if (flip > 0) mesh.indices.push(a,c,b,b,c,d); else mesh.indices.push(a,b,c,b,d,c);
+      }
+    }
+  }
+  return { mesh, tube, torus, paste, sheet };
 }
 
 function stockBikeGeometry(stock) {
@@ -469,24 +484,158 @@ function mountainBikeDrivetrain(g, tube, torus, left, right) {
   }
 }
 
-const RECUMBENT = {
-  rear:[0,.344,0], front:[1.18,.344,0], crank:[1.31,.66,0], steer:[1.02,.68,0],
-  seat:[.51,.59,0], back:[.065,1.02,0], grip:[.83,.91,0],
-};
+// Cruzbike S40 (front-wheel drive, moving bottom bracket). Frame from the
+// maker's side photo: 1130 mm wheelbase, 71° steering axis, 30 mm rake, 40°
+// backrest, ~610 mm seat low point, 700x32c wheels. The boom/BB and bar are
+// set for the game rider (1.81 m): ~25° knee bend at full extension.
+const S40 = (() => {
+  const rad = Math.PI/180, hta = 71*rad, back = 40*rad;
+  const up = [-Math.cos(hta),Math.sin(hta),0], down = mul(up,-1);
+  const forward = [Math.sin(hta),Math.cos(hta),0];
+  const rear = [0,.344,0], front = [1.13,.344,0];
+  const axis = sub(front,mul(forward,.030));
+  const on = s => add(axis,mul(up,s));
+  const rest = [-Math.cos(back),Math.sin(back),0];
+  return { rear, front, up, down, forward, on, rest,
+    crown:on(.33), headLow:on(.34), headTop:on(.52), steerTop:on(.70),
+    // Pedal axle from the ankle in the foot frame: under the ball of the foot,
+    // sole (105 mm) plus the pedal body radius (16 mm).
+    crank:[1.259,.975,0], hip:[.52,.72,0], pedalSole:[.105,-.122,0],
+    barCenter:[.67,1.19,0],
+    // Hoods: a short post per side held in a handshake grip (palm in, thumb
+    // on top, wrist straight). grip = post centre (+z side), reach = the
+    // forearm-ish direction the fingers point, post = the post axis (up).
+    grip:[.61,1.30,.185], reach:unit([.88,.47,0]), post:unit([-.226,.972,0]),
+    // Seat centre line, front edge of the pan to the top of the backrest.
+    seat:[[.74,.752,0],[.65,.676,0],[.56,.628,0],[.48,.634,0],[.40,.68,0],[.30,.764,0],[.18,.865,0],[.07,.957,0]],
+    seatWidth:[.25,.29,.30,.31,.33,.34,.34,.31],
+    headrest:[-.075,1.17,0],
+    // Stopped: left ankle on the ground, ahead of the seat and outside the wheel.
+    footDown:[.80,.105,-.32] };
+})();
+const RECUMBENT = S40;
+
+function curve(points, steps = 6) {
+  // Catmull-Rom through the points.
+  const out = [];
+  for (let i = 0; i < points.length-1; i++) {
+    const p0 = points[Math.max(0,i-1)], p1 = points[i], p2 = points[i+1], p3 = points[Math.min(points.length-1,i+2)];
+    for (let k = 0; k < steps; k++) {
+      const t = k/steps, t2 = t*t, t3 = t2*t;
+      out.push(p1.map((_,c) => .5*(2*p1[c]+(-p0[c]+p2[c])*t+(2*p0[c]-5*p1[c]+4*p2[c]-p3[c])*t2+(-p0[c]+3*p1[c]-3*p2[c]+p3[c])*t3)));
+    }
+  }
+  out.push(points[points.length-1]);
+  return out;
+}
+
+function recumbentFrame(tube, torus, sheet) {
+  const g = S40, F = JOINT.frame, S = JOINT.steer;
+  const path = (points, r0, r1, material, joint, sides = 10) => {
+    const c = curve(points);
+    for (let i = 0; i < c.length-1; i++)
+      tube(c[i],c[i+1],r0+(r1-r0)*i/(c.length-1),material,joint,r0+(r1-r0)*(i+1)/(c.length-1),sides);
+  };
+  // Hydroformed main frame: head tube, down and back under the seat. Two
+  // overlapping tubes give the tall oval section.
+  const main = [add(g.headTop,[.012,-.03,0]),[.90,.676,0],[.78,.598,0],[.64,.552,0],[.50,.536,0],[.41,.542,0]];
+  for (const dy of [-.012,.012]) path(main.map(p => add(p,[0,dy,0])),.034,.026,'frame',F,12);
+  tube(g.headLow,g.headTop,.024,'frame',F,.024,12);
+  // Rear triangle: lower stays from the frame end, seat stays up to the seat.
+  for (const side of [-1,1]) {
+    const drop = add(g.rear,[0,0,side*.062]);
+    tube(add([.42,.54,0],[0,0,side*.022]),drop,.016,'frame',F,.011);
+    tube(drop,[.25,.775,side*.07],.011,'frame',F,.013);
+    tube(drop,add(drop,[.03,.012,0]),.014,'frame',F,.014);
+  }
+  tube([.25,.775,-.07],[.25,.775,.07],.010,'frame');
+  // Seat mounts on the frame under the pan.
+  for (const x of [.47,.60]) tube([x,.56,0],[x,x < .5 ? .60 : .625,0],.010,'metal');
+  // Carbon shell with a mesh cushion on top, dished to the sides.
+  const line = curve(g.seat,5), widths = curve(g.seatWidth.map(w => [w,0,0]),5).map(w => w[0]);
+  const rows = (lift, scale) => line.map((c,i) => {
+    const t = unit(sub(line[Math.min(i+1,line.length-1)],line[Math.max(i-1,0)]));
+    const n = [-t[1],t[0],0];
+    const row = [];
+    for (let k = 0; k <= 8; k++) {
+      const v = -1+k/4, w = widths[i]*scale/2;
+      row.push(add(add(c,[0,0,v*w]),mul(n,lift+.045*v*v)));
+    }
+    return row;
+  });
+  sheet(rows(-.022,1),'dark',F);
+  sheet(rows(-.004,.92),'dark',F);
+  const edge = rows(-.013,1);
+  for (const k of [0,8]) for (let i = 0; i < edge.length-1; i++) tube(edge[i][k],edge[i+1][k],.010,'dark',F,.010,6);
+  for (let k = 0; k < 8; k++) for (const i of [0,edge.length-1]) tube(edge[i][k],edge[i][k+1],.010,'dark',F,.010,6);
+  // Headrest on a stalk from the top of the backrest.
+  const top = g.seat[g.seat.length-1];
+  tube(add(top,mul([.643,.766,0],-.02)),add(g.headrest,[-.03,-.06,0]),.009,'metal');
+  const pad = [];
+  for (let i = 0; i <= 3; i++) {
+    const row = [];
+    for (let k = 0; k <= 6; k++) {
+      const v = -1+k/3;
+      row.push(add(g.headrest,[-.02*v*v+.012*(i-1.5)*(i-1.5)*.3,(i-1.5)*.035,v*.085]));
+    }
+    pad.push(row);
+  }
+  sheet(pad,'dark',F);
+  // Steering: head tube bearing, fork, and the front triangle that carries the
+  // bottom bracket (boom, chainstays) all turn with the bars.
+  tube(add(g.headTop,mul(g.up,-.004)),g.steerTop,.016,'dark',S);
+  for (const side of [-1,1]) {
+    const crown = add(g.crown,[0,0,side*.048]), axle = add(g.front,[0,0,side*.054]);
+    tube(add(g.crown,[0,0,side*.005]),crown,.016,'dark',S);
+    tube(crown,axle,.016,'dark',S,.011);
+    tube(add(g.crank,[0,0,side*.034]),axle,.015,'dark',S,.012);
+  }
+  tube(add(g.crown,[0,0,-.054]),add(g.crown,[0,0,.054]),.016,'dark',S);
+  // Boom and bar: one sweep from the bottom bracket, through the steerer
+  // clamp, up and back to the bar centre.
+  const clamp = add(g.steerTop,mul(g.up,.012));
+  path([add(g.crank,[.03,-.004,0]),g.crank,mix(g.crank,clamp,.55),clamp,mix(clamp,g.barCenter,.55),add(g.barCenter,[.01,-.01,0]),g.barCenter],.022,.014,'dark',S);
+  tube(add(g.crank,[0,0,-.040]),add(g.crank,[0,0,.040]),.023,'dark',S);
+  tube(add(clamp,mul(g.up,-.03)),add(clamp,mul(g.up,.02)),.024,'dark',S);
+  for (const side of [-1,1]) {
+    const z = v => [v[0],v[1],side*v[2]];
+    const center = z(g.grip), top = add(center,mul(g.post,.05)), bottom = add(center,mul(g.post,-.075));
+    // Bar out and back from the centre to the top of the hood.
+    path([g.barCenter,z([g.barCenter[0]-.005,g.barCenter[1]+.03,.09]),add(top,[.03,.01,-side*.035]),top],.013,.012,'dark',S);
+    // Hood post (taped), with a short forward hook at the bottom.
+    tube(add(top,mul(g.post,.012)),bottom,.016,'dark',S,.016,12);
+    path([bottom,add(bottom,add(mul(g.post,-.015),mul(g.reach,.012))),add(bottom,add(mul(g.post,-.02),mul(g.reach,.045)))],.013,.012,'dark',S);
+    // Brake lever: from the hood top, out in front of the fingers and down.
+    const pivot = add(top,mul(g.reach,.03));
+    tube(add(top,mul(g.post,.01)),pivot,.010,'dark',S,.009);
+    tube(pivot,add(add(pivot,mul(g.reach,.045)),mul(g.post,-.10)),.005,'metal',S,.004);
+  }
+  // Disc calipers.
+  tube(add(g.front,[-.07,.05,-.06]),add(g.front,[-.02,.08,-.06]),.012,'dark',S);
+  tube(add(g.rear,[.055,.055,-.07]),add(g.rear,[.09,.035,-.07]),.012,'dark',F);
+  // Drivetrain on the front wheel: cassette, derailleur, chain.
+  for (let i = 0; i < 6; i++) torus(add(g.front,[0,0,.022+i*.005]),.045-i*.004,.004,.0018,'metal',JOINT.front);
+  const ring = .085, cog = .035, cz = .060;
+  const mech = add(g.front,[.03,-.085,cz]);
+  tube(add(g.front,[0,0,cz]),mech,.006,'dark',S);
+  for (const d of [[0,0],[-.02,-.07]]) torus(add(mech,[d[0],d[1],0]),.016,.004,.003,'dark',S);
+  for (const dz of [-.008,.008]) tube(add(mech,[0,0,dz]),add(mech,[-.02,-.07,dz]),.006,'dark',S,.006,6);
+  const from = sub(g.front,g.crank), dir = unit(from), n = [-dir[1],dir[0],0];
+  const link = (a,b) => tube(a,b,.003,'metal',S,.003,4);
+  link(add(add(g.crank,mul(n,ring)),[0,0,.043]),add(add(g.front,mul(n,cog)),[0,0,cz]));
+  link(add(add(g.crank,mul(n,-ring)),[0,0,.043]),add(add(mech,[0,.016,0]),[0,0,0]));
+}
 
 function customBikeGeometry(type) {
   const recumbent = type === 'Recumbent';
-  const { mesh, tube, torus, paste } = meshBuilder();
+  const { mesh, tube, torus, paste, sheet } = meshBuilder();
   const mtb = recumbent ? null : mtbGeometry(type);
-  const rear = recumbent ? RECUMBENT.rear : mtb.rear;
-  const front = recumbent ? RECUMBENT.front : mtb.front;
-  const crank = recumbent ? RECUMBENT.crank : mtb.crank;
-  const steer = recumbent ? RECUMBENT.steer : mtb.crown;
-  const seat = RECUMBENT.seat;
-  const head = [1.02,.76,0];
-  const grip = RECUMBENT.grip;
-  // 29 x 2.4" XC tyres on the MTBs.
-  const tire = recumbent ? .022 : .030;
+  const rear = recumbent ? S40.rear : mtb.rear;
+  const front = recumbent ? S40.front : mtb.front;
+  const crank = recumbent ? S40.crank : mtb.crank;
+  const steer = recumbent ? S40.crown : mtb.crown;
+  // 29 x 2.4" XC tyres on the MTBs; 700x32c on the recumbent.
+  const tire = recumbent ? .016 : .030;
   for (const [center,joint] of [[rear,JOINT.rear],[front,JOINT.front]]) {
     torus(center,center[1]-tire,tire,tire*.94,'dark',joint);
     torus(center,center[1]-2*tire+.007,.011,.014,'metal',joint);
@@ -510,34 +659,8 @@ function customBikeGeometry(type) {
     if (recumbent) torus(add(center,[0,0,-.048]),.078,.006,.003,'metal',joint);
   }
 
-  if (recumbent) {
-    const junction = [.61,.55,0];
-    tube(rear,junction,.034,'frame',JOINT.frame,.057);
-    tube(junction,head,.057,'frame',JOINT.frame,.043);
-    tube(rear,[.27,.78,0],.019,'frame');
-    const back = RECUMBENT.back;
-    for (const z of [-.093,0,.093]) {
-      tube(add(seat,[0,0,z]),add([.34,.65,0],[0,0,z]),.047,'dark');
-      tube(add([.34,.65,0],[0,0,z]),add(back,[0,0,z]),.047,'dark',JOINT.frame,.046);
-    }
-    tube(head,crank,.025,'dark',JOINT.steer,.021);
-    for (const z of [-.058,.058]) {
-      const crown = add(steer,[.045,.012,z]), axle = add(front,[0,0,z]);
-      const split = mix(crown,axle,.42);
-      tube(crown,split,.019,'frame',JOINT.steer);
-      tube(split,axle,.019,'frame',JOINT.steer,.019);
-    }
-    tube(steer,head,.035,'frame');
-    tube(head,grip,.022,'dark',JOINT.steer);
-    for (const side of [-1,1]) {
-      const z = side*.205;
-      const end = add(grip,[-.026,0,z]);
-      const rise = add(grip,[-.006,-.025,z*.39]);
-      tube(grip,rise,.014,'dark',JOINT.steer);
-      tube(rise,end,.013,'dark',JOINT.steer);
-      tube(end,add(end,[.075,-.12,side*.018]),.014,'dark',JOINT.steer);
-    }
-  } else {
+  if (recumbent) recumbentFrame(tube,torus,sheet);
+  else {
     mountainBikeFrame(type,tube,paste);
     mountainBikeFront(mtb,tube);
   }
@@ -547,15 +670,20 @@ function customBikeGeometry(type) {
     mountainBikeDrivetrain(mtb,tube,torus,left,right);
     return bikeRig(mesh,rear,front,crank,steer,left,right,type);
   }
-  // Spindle through the bottom bracket, joining both crank arms.
-  tube(add(crank,[0,0,-.095]),add(crank,[0,0,.095]),.012,'metal',JOINT.crank);
-  for (const [pedal,joint] of [[left,JOINT.left],[right,JOINT.right]]) {
-    tube(add(crank,[0,0,pedal[2]]),pedal,.013,'metal',JOINT.crank);
-    tube(add(pedal,[0,0,-.044]),add(pedal,[0,0,.044]),.017,'dark',joint);
+  // 165 mm cranks, 1x 42T ring.
+  const arm = .165;
+  const l = add(crank,[-arm,0,-.115]), r = add(crank,[arm,0,.115]);
+  // Arms inboard of the pedals (z ±.052), outside the BB shell; the foot is centred on the pedal.
+  const armZ = .052;
+  tube(add(crank,[0,0,-armZ]),add(crank,[0,0,armZ]),.012,'metal',JOINT.crank);
+  for (const [pedal,joint] of [[l,JOINT.left],[r,JOINT.right]]) {
+    const side = Math.sign(pedal[2]);
+    tube(add(crank,[0,0,side*armZ]),[pedal[0],pedal[1],side*armZ],.012,'dark',JOINT.crank,.010);
+    tube([pedal[0],pedal[1],side*(armZ-.006)],add(pedal,[0,0,side*.044]),.016,'dark',joint,.016,8);
   }
-  torus(add(crank,[0,0,.065]),.081,.007,.004,'metal',JOINT.crank);
-  for (const y of [-.062,.062]) tube(add(crank,[0,y,.067]),add(front,[0,y*.6,.067]),.003,'metal',JOINT.steer);
-  return bikeRig(mesh,rear,front,crank,steer,left,right,type);
+  torus(add(crank,[0,0,.043]),.085,.006,.003,'metal',JOINT.crank);
+  for (let i = 0; i < 5; i++) tube(add(crank,[0,0,.044]),add(crank,[.075*Math.cos(i*1.2566),.075*Math.sin(i*1.2566),.044]),.006,'dark',JOINT.crank);
+  return bikeRig(mesh,rear,front,crank,steer,l,r,type);
 }
 
 const SPIN = [0,-Math.SQRT1_2,0,Math.SQRT1_2];

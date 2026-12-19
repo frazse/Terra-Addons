@@ -1,4 +1,35 @@
 const recumbentBind = new WeakMap();
+// Recumbent foot-down: per bike, how far the left foot is toward the ground.
+const recumbentStop = new WeakMap();
+const FOOT_DOWN = {speed:.5, down:.35, up:.5, circumference:2.1};
+
+// 0..1: eased toward 1 while the bike is (nearly) stopped. The game turns
+// the wheels' rotation.x by speed/circumference*2pi each frame.
+function footDownAmount(bike) {
+  const now = performance.now()/1000, spin = bike.bones[JOINT.rear].rotation.x;
+  let s = recumbentStop.get(bike);
+  if (!s || !Number.isFinite(s.spin)) { s = {time:now,spin,amount:0,speed:0}; recumbentStop.set(bike,s); }
+  const dt = Math.min(.1,Math.max(0,now-s.time));
+  if (dt > 0 && Number.isFinite(spin)) {
+    const speed = Math.abs(spin-s.spin)/dt*FOOT_DOWN.circumference/(2*Math.PI);
+    s.speed += (speed-s.speed)*Math.min(1,dt*15);
+    const stopped = s.speed < FOOT_DOWN.speed;
+    s.amount = Math.max(0,Math.min(1,s.amount+(stopped ? dt/FOOT_DOWN.down : -dt/FOOT_DOWN.up)));
+  }
+  s.time = now; if (Number.isFinite(spin)) s.spin = spin;
+  return s.amount*s.amount*(3-2*s.amount);
+}
+
+// Rotation part of a, turned toward b by w (0..1) about their relative axis.
+function blendRotation(a, b, w) {
+  const at = [a[0],a[4],a[8],0, a[1],a[5],a[9],0, a[2],a[6],a[10],0, 0,0,0,1];
+  const r = matrixProduct(b,at);
+  const angle = Math.acos(Math.max(-1,Math.min(1,(r[0]+r[5]+r[10]-1)/2)));
+  if (angle < 1e-5) return [...a.slice(0,12),0,0,0,1];
+  const axis = unit([r[6]-r[9],r[8]-r[2],r[1]-r[4]]);
+  if (!axis.every(Number.isFinite) || Math.hypot(...axis) < .5) return w < .5 ? [...a.slice(0,12),0,0,0,1] : [...b.slice(0,12),0,0,0,1];
+  return matrixProduct(axisRotation(axis,angle*w),[...a.slice(0,12),0,0,0,1]);
+}
 
 function rotationBetween(a, b) {
   const x = unit(a), y = unit(b), c = dot(x,y);
@@ -37,37 +68,59 @@ function updateRecumbent(pose) {
     recumbentBind.set(rider,rig);
   }
   const {bind,index} = rig;
-  const p = name => bind[index.get(name)].slice(12,15);
+  const g = RECUMBENT;
+  const p = name => index.has(name) ? bind[index.get(name)].slice(12,15) : undefined;
   const transforms = new Map();
   const bicycle = bike.boneMatrices.subarray(0,16);
   const toBike = inverseRig(bicycle);
+  // The game's animated skin transform of a bone, in bike space.
+  const animated = name => { const i = index.get(name); return matrixProduct(toBike,rider.boneMatrices.subarray(i*16,i*16+16)); };
   const steering = matrixProduct(toBike,bike.boneMatrices.subarray(JOINT.steer*16, (JOINT.steer+1)*16));
-  const lean = rotationBetween([0,1,0],[-.60,.80,0]);
-  const pelvis = p('spine.1');
-  const torso = moveJoint(lean,pelvis,[.565,.675,0]);
-  for (const name of ['root','spine.1','spine.2','spine.3','neck','shoulder.l','shoulder.r']) transforms.set(name,torso);
-  transforms.set('head',moveJoint(IDENTITY,p('head'),matrixPoint(torso,p('head'))));
+  // Torso along the 40° backrest, hips in the pan; neck and head come back
+  // toward upright so the rider looks up the road.
+  const lean = rotationBetween([0,1,0],g.rest);
+  const hips = mix(p('upperLeg.l'),p('upperLeg.r'),.5);
+  const torso = moveJoint(lean,hips,g.hip);
+  for (const name of ['root','spine.1','spine.2','spine.3','shoulder.l','shoulder.r']) transforms.set(name,torso);
+  const neck = moveJoint(rotationBetween([0,1,0],unit(mix(g.rest,[0,1,0],.45))),p('neck'),matrixPoint(torso,p('neck')));
+  transforms.set('neck',neck);
+  transforms.set('head',moveJoint(rotationBetween([0,1,0],[-.24,.97,0]),p('head'),matrixPoint(neck,p('head'))));
+  // Feet toes-up on the pedals (rotated with the front triangle).
+  const toesUp = matrixProduct(steering,axisRotation([0,0,1],72*DEG));
+  // Stopped: left foot down on the ground beside the front wheel.
+  const down = footDownAmount(bike);
 
   for (const [side,sign,pedal] of [['l',-1,JOINT.left],['r',1,JOINT.right]]) {
     const leg = 'upperLeg.'+side, shin = 'lowerLeg.'+side, foot = 'foot.'+side;
     const arm = 'upperArm.'+side, forearm = 'forearm.'+side, hand = 'hand.'+side;
-    const hip = add(matrixPoint(torso,p(leg)),[.025,.045,0]);
+    const hip = matrixPoint(torso,p(leg));
     const pedalPosition = matrixPoint(toBike,bike.bones[pedal].worldMatrix.slice(12,15));
-    const ankle = add(pedalPosition,[-.105,.055,0]);
+    let ankle = sub(pedalPosition,matrixVector(toesUp,g.pedalSole));
+    let footRotation = toesUp, pole = [0,1,sign*.04];
+    if (side === 'l' && down > 0) {
+      // Out sideways first, then down, so the foot clears the wheel.
+      const ground = g.footDown, out = Math.min(1,down*2);
+      ankle = [ankle[0]+(ground[0]-ankle[0])*down, ankle[1]+(ground[1]-ankle[1])*down,
+        ankle[2]+(ground[2]-ankle[2])*out*out*(3-2*out)];
+      footRotation = blendRotation(toesUp,axisRotation([0,1,0],10*DEG),down);
+      pole = mix(pole,[.4,1,-.5],down);
+    }
     const knee = jointBend(hip,ankle,Math.hypot(...sub(p(shin),p(leg))),
-      Math.hypot(...sub(p(foot),p(shin))),[0,1,sign*.15]);
+      Math.hypot(...sub(p(foot),p(shin))),pole);
+    // Rough arm toward the grip; gripArms below wraps the hands round it.
     const shoulder = matrixPoint(torso,p(arm));
-    const wrist = matrixPoint(steering,add(RECUMBENT.grip,[-.058,.012,sign*.204]));
+    const wrist = matrixPoint(steering,sub([g.grip[0],g.grip[1],sign*g.grip[2]],mul(g.reach,GRIP.palmDepth)));
     const elbow = jointBend(shoulder,wrist,Math.hypot(...sub(p(forearm),p(arm))),
-      Math.hypot(...sub(p(hand),p(forearm))),[0,-1,sign*.50]);
+      Math.hypot(...sub(p(hand),p(forearm))),[0,-1,sign*.6]);
+    const lower = rotationBetween(sub(p(hand),p(forearm)),sub(wrist,elbow));
+    transforms.set(arm,moveJoint(rotationBetween(sub(p(forearm),p(arm)),sub(elbow,shoulder)),p(arm),shoulder));
+    transforms.set(forearm,moveJoint(lower,p(forearm),elbow));
+    transforms.set(hand,moveJoint(lower,p(hand),wrist));
 
-    for (const [bone,next,start,end] of [[leg,shin,hip,knee],[shin,foot,knee,ankle],
-      [arm,forearm,shoulder,elbow],[forearm,hand,elbow,wrist]]) {
+    for (const [bone,next,start,end] of [[leg,shin,hip,knee],[shin,foot,knee,ankle]]) {
       transforms.set(bone,moveJoint(rotationBetween(sub(p(next),p(bone)),sub(end,start)),p(bone),start));
     }
-    transforms.set(foot,moveJoint(steering, p(foot),ankle));
-    transforms.set(hand,moveJoint(rotationBetween(sub(p('fingers.'+side),p(hand)),
-      matrixVector(steering,[1,-.55,0])),p(hand),wrist));
+    transforms.set(foot,moveJoint(footRotation,p(foot),ankle));
   }
 
   for (const [i,bone] of rider.bones.entries()) {
@@ -82,6 +135,22 @@ function updateRecumbent(pose) {
     rider.boneMatrices.set(matrixProduct(delta,rider.boneMatrices.subarray(offset,offset+16)),offset);
     bone.worldMatrix.set(world);
   }
+  // Hands on the hoods, handshake grip: fingers along the forearm wrapping
+  // round the post, thumb up, back of the hand outward, wrist straight.
+  const steer = bike.boneMatrices.subarray(JOINT.steer*16,(JOINT.steer+1)*16);
+  const steerVector = v => unit(matrixVector(steer,v));
+  const reject = (v,axis) => sub(v,mul(axis,dot(v,axis)));
+  const P = GRIP;
+  const handFrame = sign => {
+    const F = steerVector(g.reach);
+    const T = unit(reject(steerVector(g.post),F));
+    const back = cross(F,T);
+    const B = dot(back,steerVector([0,0,sign])) >= 0 ? back : mul(back,-1);
+    const barCenter = matrixPoint(steer,[g.grip[0],g.grip[1],sign*g.grip[2]]);
+    return {F,T,B,barCenter,lateral:mul(T,-1),
+      goal:add(add(barCenter,mul(B,P.palmHeight)),mul(F,-P.palmDepth))};
+  };
+  gripArms(rider,new Map(rider.bones.map((bone,i) => [bone.name,i])),handFrame,steerVector,P);
 }
 
 const MTB_BY_RIG = new Map(Object.keys(MTB).map(type => [MTB[type].name,type]));
@@ -148,6 +217,20 @@ function alignMountainBikeGrips(pose, type) {
   // game poses for, so hinge the upper body up through the spine until the
   // arms reach the grips with only a slight elbow bend (capped).
   liftTorso(rider,byName,handFrame,matrixVector(bike.boneMatrices.subarray(0,16),[0,0,1]));
+  gripArms(rider,byName,handFrame,steerVector,P);
+}
+
+// Grip a transverse bar with both hands (rider world space). handFrame(sign)
+// gives the wanted fingers/thumb/back directions, the bar centre under the
+// palm and the wrist goal; steerVector maps bike directions to the world.
+function gripArms(rider, byName, handFrame, steerVector, P = GRIP) {
+  const position = index => rider.bones[index].worldMatrix.slice(12,15);
+  const turn = (v,axis,a) => add(add(mul(v,Math.cos(a)),mul(cross(axis,v),Math.sin(a))),mul(axis,dot(axis,v)*(1-Math.cos(a))));
+  const reject = (v,axis) => sub(v,mul(axis,dot(v,axis)));
+  const twistAngle = (from,to,axis) => {
+    const a = unit(reject(from,axis)), b = unit(reject(to,axis));
+    return Math.atan2(dot(cross(a,b),axis),dot(a,b));
+  };
   for (const [side,sign] of [['l',-1],['r',1]]) {
     const id = name => byName.get(name+'.'+side);
     const upper = id('upperArm'), lower = id('forearm'), hand = id('hand');
@@ -162,7 +245,7 @@ function alignMountainBikeGrips(pose, type) {
     const thumbSide = unit(reject(sub(position(thumb),wrist),along));
     // Wanted hand frame (bike/steer space): fingers forward and a bit down,
     // thumb inward and down, back of the hand up.
-    const {F,T,B,barCenter,goal} = handFrame(sign);
+    const {F,T,B,barCenter,goal,lateral} = handFrame(sign);
     const reach = sub(goal,shoulder);
     const target = add(shoulder,mul(unit(reach),Math.min(Math.hypot(...reach),first+second-.004)));
     // Elbow pole flared outward about the shoulder-wrist line.
@@ -215,8 +298,10 @@ function alignMountainBikeGrips(pose, type) {
       parent = matrixProduct(moveJoint(rotationBetween(current,direction),joint,joint),parent);
       moves.set(bone,parent);
     }
-    // Thumb: under the bar on the inside, tip pointing forward/outward.
-    const local = v => add(barCenter,add(add(mul(F,v[0]),mul(B,v[1])),mul(steerVector([0,0,sign]),v[2])));
+    // Thumb: under the bar on the inside (on top for a hood post), tip
+    // pointing forward/outward.
+    const side3 = lateral ?? steerVector([0,0,sign]);
+    const local = v => add(barCenter,add(add(mul(F,v[0]),mul(B,v[1])),mul(side3,v[2])));
     if (thumbs.length) {
       let move = aim(thumbs[0],thumbs[1] ?? thumbs[0],local(P.thumbAt),handMove);
       moves.set(thumbs[0],move);
@@ -427,7 +512,10 @@ function updateSuspension(pose, type, crankAngle) {
   Object.assign(s.debug,{swing,rocker,shock:Math.hypot(...sub(shockEye,links.shockFront))});
 }
 
+// Bars turn this much more than the game's steer angle, capped. The recumbent
+// steers with the cranks and feet too, so it stays closer to the real angle.
 const STEER = {gain:2, max:35*Math.PI/180};
+const RECUMBENT_STEER = {gain:1.25, max:20*Math.PI/180};
 const roadBikeCrankAngle = crank => -(crank.rotation.x+Math.PI/2);
 
 function updateCustomBike(pose) {
@@ -443,29 +531,32 @@ function updateCustomBike(pose) {
     bone.quaternion.set([s,-c,s,c]);
     bone.eulerDirty = false;
   };
-  const angle = type === 'Terra.Recumbent' ? crank.rotation.x
-    : roadBikeCrankAngle(crank);
+  const angle = roadBikeCrankAngle(crank);
   spin(crank,angle);
+  // The game advances rotation.x as the bike rolls; in our basis that is
+  // backward, so negate it (tyre tops move forward).
   for (const joint of [JOINT.front,JOINT.rear]) {
     const wheel = bike.bones[joint];
-    spin(wheel,wheel.rotation.x);
+    spin(wheel,-wheel.rotation.x);
   }
   for (const joint of [JOINT.left,JOINT.right]) {
     const pedal = bike.bones[joint];
     pedal.quaternion.set([Math.sin(-angle/2),0,0,Math.cos(-angle/2)]);
     pedal.eulerDirty = false;
   }
-  if (type !== 'Terra.Recumbent') {
+  {
     // The game writes the steer angle to Bike.Wheel's euler Y. The stock bone
     // has that axis along the head tube, pointing down toward the axle; ours
     // is unrotated, so turn about our own steering axis the same way.
-    const steer = bike.bones[JOINT.steer], down = mtbGeometry(MTB_BY_RIG.get(type)).down;
-    // Exaggerated (x2, capped at 35 deg) so the bars read clearly in bends.
+    const steer = bike.bones[JOINT.steer];
+    const down = type === 'Terra.Recumbent' ? RECUMBENT.down : mtbGeometry(MTB_BY_RIG.get(type)).down;
+    // Exaggerated so the bars read clearly in bends (see STEER).
     const raw = Number.isFinite(steer.rotation.y) ? steer.rotation.y : 0;
-    const half = Math.max(-STEER.max,Math.min(STEER.max,raw*STEER.gain))/2;
+    const limits = type === 'Terra.Recumbent' ? RECUMBENT_STEER : STEER;
+    const half = Math.max(-limits.max,Math.min(limits.max,raw*limits.gain))/2;
     steer.quaternion.set([down[0]*Math.sin(half),down[1]*Math.sin(half),down[2]*Math.sin(half),Math.cos(half)]);
     steer.eulerDirty = false;
-    updateSuspension(pose,MTB_BY_RIG.get(type),angle);
+    if (type !== 'Terra.Recumbent') updateSuspension(pose,MTB_BY_RIG.get(type),angle);
   }
   const root = bike.bones[JOINT.frame].parent;
   (root ?? bike.bones[JOINT.frame]).updateMatrixWorld();

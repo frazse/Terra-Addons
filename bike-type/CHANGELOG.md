@@ -1,3 +1,10 @@
+## 0.1.24
+- Rebuilt the recumbent from scratch, modelled on the Cruzbike S40: 1130 mm wheelbase, 71° head angle, 40° backrest, 700c wheels, carbon seat with mesh cushion and headrest. It is front-wheel drive, so the cranks, chain and fork turn with the bars.
+- The recumbent rider lies back on the seat, with the hips and thighs resting in the pan. The feet sit on the pedals toes-up, and the hands hold the hoods in a handshake grip.
+- The recumbent's handlebars, cranks and feet steer about the head tube. The turn is exaggerated 1.25× (capped at 20°).
+- When the recumbent stops, the rider puts the left foot down on the ground. It goes back to the pedal when the bike moves off.
+- Fixed the wheels on all custom bikes turning backwards, and the recumbent's cranks pedalling backwards.
+
 ## 0.1.21
 - Turn the mountain-bike handlebars, fork and front wheel about the real head-tube axis, in the same direction as the road bike. The turn is exaggerated 2× (capped at 35°) so it reads clearly in bends, and the hands stay on the grips.
 
