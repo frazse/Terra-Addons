@@ -159,6 +159,9 @@ const gripDiagnosed = new Set();
 const DEG = Math.PI/180;
 // Extra forward lean when pedalling out of the saddle (not sprinting).
 const STAND_LEAN = 11*DEG;
+// MTB aero tuck (at full 'drops'): hands this far from the bar centre,
+// elbows bent and tucked in.
+const AERO = {gripZ:.15, elbowBend:70*DEG, flare:5*DEG, thumbDown:-.25, splay:0, lean:5*DEG};
 // Flat-bar grip shape (metres / radians).
 const GRIP = {pitch:.45, splay:.15, thumbDown:0, palmHeight:.021, palmDepth:.108,
   flare:30*DEG, maxWrist:15*DEG, forearmShare:.6, elbowBend:25*DEG, maxLift:15*DEG, wrap:.020, tipLength:.016,
@@ -179,6 +182,9 @@ function alignMountainBikeGrips(pose, type) {
   // Rigid move: into bike space, onto this bike's crank (and lower), then
   // with the frame's suspension sink/pitch back out to the world.
   const standing = standingAmount(rider,byName,bike);
+  // Fast seated riding: the game drops the road rider onto the drops; on
+  // the MTB tuck instead (lower torso, bent elbows, hands toward the stem).
+  const aero = aeroAmount(rider,byName,bike);
   const base = bike.bones[JOINT.frame].parent?.worldMatrix;
   const offset = add(geometry.riderShift,geometry.riderDrop);
   const carry = base ? matrixProduct(frame,matrixProduct([1,0,0,0, 0,1,0,0, 0,0,1,0, ...offset,1],inverseRig(base)))
@@ -194,11 +200,13 @@ function alignMountainBikeGrips(pose, type) {
   // between an outward elbow flare (no skin twist at all), the forearm and the
   // wrist, so no single joint twists much. Fingers then wrap round the front
   // of the grip one segment at a time and the thumb closes underneath.
-  const P = GRIP;
+  const P = aero > 0 ? {...GRIP, elbowBend:GRIP.elbowBend+(AERO.elbowBend-GRIP.elbowBend)*aero,
+    flare:GRIP.flare+(AERO.flare-GRIP.flare)*aero, thumbDown:GRIP.thumbDown+(AERO.thumbDown-GRIP.thumbDown)*aero,
+    splay:GRIP.splay+(AERO.splay-GRIP.splay)*aero} : GRIP;
   const turn = (v,axis,a) => add(add(mul(v,Math.cos(a)),mul(cross(axis,v),Math.sin(a))),mul(axis,dot(axis,v)*(1-Math.cos(a))));
   const reject = (v,axis) => sub(v,mul(axis,dot(v,axis)));
   const steerVector = v => unit(matrixVector(steer,v));
-  const bar = geometry.bar(geometry.gripZ);
+  const bar = geometry.bar(geometry.gripZ+(AERO.gripZ-geometry.gripZ)*aero);
   const twistAngle = (from,to,axis) => {
     const a = unit(reject(from,axis)), b = unit(reject(to,axis));
     return Math.atan2(dot(cross(a,b),axis),dot(a,b));
@@ -219,9 +227,10 @@ function alignMountainBikeGrips(pose, type) {
   // XC posture: the flat bar is closer and higher than the road hoods the
   // game poses for, so hinge the upper body up through the spine until the
   // arms reach the grips with only a slight elbow bend (capped).
-  liftTorso(rider,byName,handFrame,matrixVector(bike.boneMatrices.subarray(0,16),[0,0,1]));
+  liftTorso(rider,byName,handFrame,matrixVector(bike.boneMatrices.subarray(0,16),[0,0,1]),P);
   // Standing pedalling (not sprinting): the game rocks the bike under the
   // rider, so lean a little further forward to keep both grips in reach.
+  if (aero > 0) hingeSpine(rider,byName,matrixVector(bike.boneMatrices.subarray(0,16),[0,0,1]),-AERO.lean*aero);
   if (standing > 0) hingeSpine(rider,byName,matrixVector(bike.boneMatrices.subarray(0,16),[0,0,1]),-STAND_LEAN*standing);
   gripArms(rider,byName,handFrame,steerVector,P);
 }
@@ -353,8 +362,7 @@ function gripArms(rider, byName, handFrame, steerVector, P = GRIP) {
 
 // Hinge spine.1-3 (and everything above) about the lateral axis, spread over
 // the three joints, by the smallest angle that gives GRIP.elbowBend.
-function liftTorso(rider, byName, handFrame, lateral) {
-  const P = GRIP;
+function liftTorso(rider, byName, handFrame, lateral, P = GRIP) {
   const spine = ['spine.1','spine.2','spine.3'].map(n => byName.get(n));
   const arms = [['l',-1],['r',1]].map(([side,sign]) => {
     const [upper,lower,hand] = ['upperArm','forearm','hand'].map(n => byName.get(n+'.'+side));
@@ -406,6 +414,22 @@ function liftTorso(rider, byName, handFrame, lateral) {
     bone.worldMatrix.set(matrixProduct(moves[k],bone.worldMatrix));
   }
   liftTorso.last = angle;
+}
+
+// 0..1 how far the game has put the (seated) rider onto the drops: from its
+// hand height below the hips (rider root space), -.072 m on the hoods and
+// -.171 m fully on the drops. Out of the saddle it is 0.
+function aeroAmount(rider, byName, bike) {
+  const [hip,left,right] = ['upperLeg.l','hand.l','hand.r'].map(n => byName.get(n));
+  if ([hip,left,right].some(i => i === undefined)) return 0;
+  const outer = bike.bones[JOINT.frame].parent?.parent?.worldMatrix;
+  const local = i => { const at = rider.bones[i].worldMatrix.slice(12,15); return outer ? matrixPoint(inverseRig(outer),at) : at; };
+  const h = local(hip), l = local(left), r = local(right);
+  // Ramp from -.080 (just below the hoods' -.065..-.073 range) to -.171.
+  const drop = (-.080-((l[1]+r[1])/2-h[1]))/.091;
+  const seated = (.30-h[0])/.06;
+  const amount = Math.max(0,Math.min(1,drop))*Math.max(0,Math.min(1,seated));
+  return Number.isFinite(amount) ? amount : 0;
 }
 
 // 0 seated or sprinting, 1 standing: from the game's hip position (rider

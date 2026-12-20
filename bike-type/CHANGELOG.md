@@ -1,3 +1,6 @@
+## 0.1.32
+- New mountain-bike aero tuck: when the game switches to its "drops" riding pose at speed, the mountain biker instead bends forward a little, moves the hands in towards the stem and tucks the elbows in close to the body. Normal seated, standing and sprint riding are unchanged.
+
 ## 0.1.29
 - Mountain-bike fork crowns are wider: the stanchions are 128 mm apart, as on Boost 110 forks, with a solid crown bridge across their tops.
 - The wrists stay nearly straight on the grips, instead of bending down in front of the bar, and no longer look pinched. The elbows flare out a bit more and the hand sits flat on top of the grip.
