@@ -380,8 +380,12 @@ function mountainBikeFront(g, tube) {
   // Lowers top out ~80% of travel below the crown (fork at sag).
   const sealAlong = axleToCrown-g.travel*.75-.03;
   const seal = add(front,mul(up,sealAlong));
-  for (const z of [-.058,.058]) {
-    tube(add(crown,[0,0,z*.25]),add(legTop,[0,0,z]),.022,'dark',s,.024);
+  // Stanchions 128 mm apart (Boost 110 lowers sit just outside the hub).
+  const half = .064;
+  // Crown: a solid bridge across the stanchion tops, swept up to the steerer.
+  tube(add(legTop,[0,0,-half-.012]),add(legTop,[0,0,half+.012]),.021,'dark',s,.021);
+  for (const z of [-half,half]) {
+    tube(add(crown,[0,0,z*.25]),add(legTop,[0,0,z*.8]),.022,'dark',s,.024);
     tube(add(legTop,[0,0,z]),add(seal,[0,0,z]),g.stanchion,'metal',s);
     tube(add(seal,[0,0,z]),add(front,[0,0,z]),g.stanchion+.007,'dark',JOINT.fork,.018);
   }
@@ -390,8 +394,8 @@ function mountainBikeFront(g, tube) {
   const archAhead = Math.max(.03,Math.sqrt(Math.max(0,.382**2-(archAlong+.012)**2))+.012);
   const archAt = (ahead,z) => add(add(add(front,mul(up,archAlong)),mul(forward,ahead)),[0,0,z]);
   for (const side of [-1,1]) {
-    tube(archAt(.012,side*.058),archAt(archAhead*.7,side*.040),.011,'dark',JOINT.fork,.011);
-    tube(archAt(archAhead*.7,side*.040),add(archAt(archAhead,0),mul(up,.012)),.011,'dark',JOINT.fork,.012);
+    tube(archAt(.012,side*half),archAt(archAhead*.7,side*half*.72),.011,'dark',JOINT.fork,.011);
+    tube(archAt(archAhead*.7,side*half*.72),add(archAt(archAhead,0),mul(up,.012)),.011,'dark',JOINT.fork,.012);
   }
   // Steerer, spacers and integrated bar/stem.
   tube(add(head,mul(up,.004)),steerTop,.019,'dark',s);

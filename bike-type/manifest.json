@@ -1,7 +1,7 @@
 {
   "id": "bike-type",
   "name": "Bike Type",
-  "version": "0.1.24",
+  "version": "0.1.29",
   "description": "Choose a bike model for your rider in Terra.",
   "matches": ["https://biketerra.com/ride*"],
   "js": ["models.js", "pose.js", "main.js"],

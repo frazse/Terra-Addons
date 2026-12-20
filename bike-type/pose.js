@@ -157,9 +157,11 @@ const MTB_BY_RIG = new Map(Object.keys(MTB).map(type => [MTB[type].name,type]));
 
 const gripDiagnosed = new Set();
 const DEG = Math.PI/180;
+// Extra forward lean when pedalling out of the saddle (not sprinting).
+const STAND_LEAN = 11*DEG;
 // Flat-bar grip shape (metres / radians).
-const GRIP = {pitch:.45, splay:.15, thumbDown:.35, palmHeight:.021, palmDepth:.108,
-  flare:15*DEG, forearmShare:.5, elbowBend:25*DEG, maxLift:15*DEG, wrap:.020, tipLength:.016,
+const GRIP = {pitch:.45, splay:.15, thumbDown:0, palmHeight:.021, palmDepth:.108,
+  flare:30*DEG, maxWrist:15*DEG, forearmShare:.6, elbowBend:25*DEG, maxLift:15*DEG, wrap:.020, tipLength:.016,
   thumbAt:[-.010,-.022,-.038], thumbTip:[.020,-.018,-.020]};
 
 function alignMountainBikeGrips(pose, type) {
@@ -176,6 +178,7 @@ function alignMountainBikeGrips(pose, type) {
   const drop = matrixVector(frame,geometry.riderDrop);
   // Rigid move: into bike space, onto this bike's crank (and lower), then
   // with the frame's suspension sink/pitch back out to the world.
+  const standing = standingAmount(rider,byName,bike);
   const base = bike.bones[JOINT.frame].parent?.worldMatrix;
   const offset = add(geometry.riderShift,geometry.riderDrop);
   const carry = base ? matrixProduct(frame,matrixProduct([1,0,0,0, 0,1,0,0, 0,0,1,0, ...offset,1],inverseRig(base)))
@@ -217,6 +220,9 @@ function alignMountainBikeGrips(pose, type) {
   // game poses for, so hinge the upper body up through the spine until the
   // arms reach the grips with only a slight elbow bend (capped).
   liftTorso(rider,byName,handFrame,matrixVector(bike.boneMatrices.subarray(0,16),[0,0,1]));
+  // Standing pedalling (not sprinting): the game rocks the bike under the
+  // rider, so lean a little further forward to keep both grips in reach.
+  if (standing > 0) hingeSpine(rider,byName,matrixVector(bike.boneMatrices.subarray(0,16),[0,0,1]),-STAND_LEAN*standing);
   gripArms(rider,byName,handFrame,steerVector,P);
 }
 
@@ -245,16 +251,33 @@ function gripArms(rider, byName, handFrame, steerVector, P = GRIP) {
     const thumbSide = unit(reject(sub(position(thumb),wrist),along));
     // Wanted hand frame (bike/steer space): fingers forward and a bit down,
     // thumb inward and down, back of the hand up.
-    const {F,T,B,barCenter,goal,lateral} = handFrame(sign);
-    const reach = sub(goal,shoulder);
-    const target = add(shoulder,mul(unit(reach),Math.min(Math.hypot(...reach),first+second-.004)));
-    // Elbow pole flared outward about the shoulder-wrist line.
-    const line = unit(sub(target,shoulder));
-    let pole = reject(sub(elbow,mix(shoulder,wrist,.5)),line);
+    let {F,T,B,barCenter,goal,lateral} = handFrame(sign);
     const outward = steerVector([0,0,sign]);
-    const flare = dot(cross(pole,outward),line) >= 0 ? P.flare : -P.flare;
-    pole = turn(pole,line,flare);
-    const bend = jointBend(shoulder,target,first,second,pole);
+    const solve = goal => {
+      const reach = sub(goal,shoulder);
+      const target = add(shoulder,mul(unit(reach),Math.min(Math.hypot(...reach),first+second-.004)));
+      // Elbow pole flared outward about the shoulder-wrist line.
+      const line = unit(sub(target,shoulder));
+      let pole = reject(sub(elbow,mix(shoulder,wrist,.5)),line);
+      const flare = dot(cross(pole,outward),line) >= 0 ? P.flare : -P.flare;
+      pole = turn(pole,line,flare);
+      return {target,bend:jointBend(shoulder,target,first,second,pole)};
+    };
+    let {target,bend} = solve(goal);
+    // Keep the wrist near straight: turn the fingers toward the forearm
+    // (the palm rolls further over the bar) until the bend is P.maxWrist.
+    for (let pass = 0; pass < 3; pass++) {
+      const axis = unit(sub(target,bend)), angle = Math.acos(Math.max(-1,Math.min(1,dot(F,axis))));
+      if (!(angle > P.maxWrist)) break;
+      const pivot = cross(F,axis);
+      if (Math.hypot(...pivot) < 1e-6) break;
+      const back = B;
+      F = unit(turn(F,unit(pivot),angle-P.maxWrist));
+      T = unit(reject(T,F));
+      const b = cross(F,T);
+      B = dot(b,back) >= 0 ? b : mul(b,-1);
+      ({target,bend} = solve(add(add(barCenter,mul(B,P.palmHeight)),mul(F,-P.palmDepth))));
+    }
     const upperRotation = rotationBetween(sub(elbow,shoulder),sub(bend,shoulder));
     // Carry the upper arm's roll so the elbow flare doesn't twist the elbow.
     const upperTwist = twistAngle(matrixVector(upperRotation,sub(wrist,elbow)),sub(target,bend),unit(sub(bend,shoulder)));
@@ -383,6 +406,47 @@ function liftTorso(rider, byName, handFrame, lateral) {
     bone.worldMatrix.set(matrixProduct(moves[k],bone.worldMatrix));
   }
   liftTorso.last = angle;
+}
+
+// 0 seated or sprinting, 1 standing: from the game's hip position (rider
+// root space): seated ~.20 m, sprint ~.33 m, standing ~.41 m forward.
+function standingAmount(rider, byName, bike) {
+  const hip = byName.get('upperLeg.l');
+  if (hip === undefined) return 0;
+  const outer = bike.bones[JOINT.frame].parent?.parent?.worldMatrix;
+  const at = rider.bones[hip].worldMatrix.slice(12,15);
+  const local = outer ? matrixPoint(inverseRig(outer),at) : at;
+  const amount = (local[0]-.33)/(.41-.33);
+  return Number.isFinite(amount) ? Math.max(0,Math.min(1,amount)) : 0;
+}
+
+// Hinge spine.1-3 (and everything above) about an axis by angle, spread
+// over the three joints.
+function hingeSpine(rider, byName, lateral, angle) {
+  const spine = ['spine.1','spine.2','spine.3'].map(n => byName.get(n));
+  if (spine.some(i => i === undefined)) return;
+  const position = i => rider.bones[i].worldMatrix.slice(12,15);
+  const axis = unit(lateral);
+  const moves = [];
+  let move = IDENTITY;
+  for (const i of spine) {
+    const at = matrixPoint(move,position(i));
+    move = matrixProduct(moveJoint(axisRotation(axis,angle/spine.length),at,at),move);
+    moves.push(move);
+  }
+  if (!moves.every(m => m.every(Number.isFinite))) return;
+  for (const [i,bone] of rider.bones.entries()) {
+    let k = spine.indexOf(i);
+    if (k < 0) {
+      let b = bone.parent;
+      while (b && b.name !== 'spine.3') b = b.parent;
+      if (!b) continue;
+      k = spine.length-1;
+    }
+    const offset = i*16;
+    rider.boneMatrices.set(matrixProduct(moves[k],rider.boneMatrices.subarray(offset,offset+16)),offset);
+    bone.worldMatrix.set(matrixProduct(moves[k],bone.worldMatrix));
+  }
 }
 
 function keepFeetOnPedals(rider, byName, drop) {

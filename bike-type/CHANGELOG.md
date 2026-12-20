@@ -1,3 +1,8 @@
+## 0.1.29
+- Mountain-bike fork crowns are wider: the stanchions are 128 mm apart, as on Boost 110 forks, with a solid crown bridge across their tops.
+- The wrists stay nearly straight on the grips, instead of bending down in front of the bar, and no longer look pinched. The elbows flare out a bit more and the hand sits flat on top of the grip.
+- When pedalling out of the saddle (not sprinting), the rider leans slightly further forward so both hands stay on the bars while the bike rocks. Seated riding and sprinting are unchanged.
+
 ## 0.1.24
 - Rebuilt the recumbent from scratch, modelled on the Cruzbike S40: 1130 mm wheelbase, 71° head angle, 40° backrest, 700c wheels, carbon seat with mesh cushion and headrest. It is front-wheel drive, so the cranks, chain and fork turn with the bars.
 - The recumbent rider lies back on the seat, with the hips and thighs resting in the pan. The feet sit on the pedals toes-up, and the hands hold the hoods in a handshake grip.
