@@ -1,0 +1,21 @@
+{
+  "id": "race-bib",
+  "name": "Race Bib",
+  "version": "0.1.2",
+  "description": "Pins a race-number style bib with each rider's name onto the lower back of their jersey.",
+  "matches": ["https://biketerra.com/ride*"],
+  "js": ["bib.js", "main.js"],
+  "enabled": true,
+  "settings": [
+    { "key": "nameFormat", "label": "Name on the bib", "type": "select", "default": "Full name",
+      "options": ["Full name", "First name", "Last name", "Initial + last name"] },
+    { "key": "uppercase", "label": "Uppercase name", "type": "checkbox", "default": true },
+    { "key": "header", "label": "Header text", "type": "text", "default": "TERRA",
+      "description": "Small text in the coloured band at the top. Leave empty for a plain band." },
+    { "key": "accent", "label": "Band color", "type": "color", "default": "#d81e2c" },
+    { "key": "showMine", "label": "Show a bib on my rider", "type": "checkbox", "default": true },
+    { "key": "range", "label": "Show bibs within (m)", "type": "number", "default": 40,
+      "description": "Riders further away keep their normal jersey. Each bib uses its own texture (about 4 MB GPU memory)." },
+    { "key": "maxBibs", "label": "Max bibs at once", "type": "number", "default": 12 }
+  ]
+}
