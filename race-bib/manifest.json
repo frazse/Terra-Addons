@@ -1,12 +1,15 @@
 {
   "id": "race-bib",
   "name": "Race Bib",
-  "version": "0.1.2",
+  "version": "0.2.2",
   "description": "Pins a race-number style bib with each rider's name onto the lower back of their jersey.",
   "matches": ["https://biketerra.com/ride*"],
   "js": ["bib.js", "main.js"],
   "enabled": true,
   "settings": [
+    { "key": "placement", "label": "Where to show the name", "type": "select", "default": "Jersey",
+      "options": ["Jersey", "Saddle plate", "Both"],
+      "description": "Jersey = a bib pinned to the lower back. Saddle plate = a plate hung under the back of the saddle, like a car number plate (covers the rear light from behind)." },
     { "key": "nameFormat", "label": "Name on the bib", "type": "select", "default": "Full name",
       "options": ["Full name", "First name", "Last name", "Initial + last name"] },
     { "key": "uppercase", "label": "Uppercase name", "type": "checkbox", "default": true },

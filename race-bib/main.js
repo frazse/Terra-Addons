@@ -15,11 +15,14 @@
 
 const APPEARANCE = '/src/lib/3d/render/webgpu/riders/appearance.js';
 const IMG_URL = '/src/lib/utils/img-url.js';
+const DRAW = '/src/lib/3d/render/webgpu/engine/draw.js';
+const BIKE_MODELS = '/src/lib/ride/riders/bike-models.js';
+const GLB = '/src/lib/3d/render/webgpu/riders/glb.js';
 const TEX = 1024;
 const KEEP_UNSEEN = 300; // frames a body draw may go unseen (culled) before we let it go
 
 let S = {
-  nameFormat: 'Full name', uppercase: true, header: 'TERRA', accent: '#d81e2c',
+  placement: 'Jersey', nameFormat: 'Full name', uppercase: true, header: 'TERRA', accent: '#d81e2c',
   showMine: true, range: 40, maxBibs: 12,
 };
 let rev = 0;
@@ -110,14 +113,14 @@ async function buildTexture(rider, name) {
   return canvas;
 }
 
-function uploadGroup(canvas) {
+function uploadGroup(canvas, size = TEX) {
   const dev = engine.device;
   const scope = featScope.child();
   const tex = dev.texture(scope, {
-    label: 'race_bib', size: [TEX, TEX], format: 'rgba8unorm-srgb',
+    label: 'race_bib', size: [size, size], format: 'rgba8unorm-srgb',
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
   });
-  dev.gpu.queue.copyExternalImageToTexture({ source: canvas }, { texture: tex }, [TEX, TEX]);
+  dev.gpu.queue.copyExternalImageToTexture({ source: canvas }, { texture: tex }, [size, size]);
   sampler ??= dev.gpu.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
   const group = engine.bindGroup('skinnedTextures', [
     { binding: 0, resource: tex.createView() },
@@ -127,12 +130,16 @@ function uploadGroup(canvas) {
 }
 
 /* ── per-rider state ───────────────────────────────────────────────────── */
+// st: { draw (body), bike (bike draw), rider, seen, dropped,
+//       jersey bib: scope, group, gameGroup, key, wantKey, building, failedKey,
+//       plate: { scope, group, draw, key, failedKey } }
 function unapply(st) {
   if (st.group && st.draw.groups && st.draw.groups[3] === st.group && st.gameGroup) st.draw.groups[3] = st.gameGroup;
   st.scope?.release();
   st.scope = null;
   st.group = null;
   st.key = null;
+  st.wantKey = null;
 }
 
 function build(st, key, name) {
@@ -151,6 +158,98 @@ function build(st, key, name) {
     st.failedKey = key;
     logOnce('build', 'Race Bib: could not build a bib texture', String(e && e.stack || e));
   }).finally(() => { st.building = false; });
+}
+
+/* ── saddle plate: our own draw, skinned by the bike's bones ───────────── */
+const PLATE_TEX = 512;
+const LIGHT_JOINT = 7; // the bike rig's rear-light bone (Bike Type keeps it on its bikes)
+const plateGeometries = new Map(); // bike model -> GPU geometry, or null = no plate on this bike
+const plateShifts = new Map(); // bike model -> Promise<[dx, dy] | null>
+
+// Centre of the rear light in a bike GLB's bind space, or null.
+function lightCentre(glb) {
+  const node = glb.nodes.find(n => n.skin >= 0);
+  const prim = glb.meshes[node ? node.mesh : 0]?.primitives[0];
+  if (!prim?.positions || !prim.skinIndices) return null;
+  const P = prim.positions, J = prim.skinIndices;
+  let x = 0, y = 0, n = 0;
+  for (let i = 0; i < P.length / 3; i++) if (J[i * 4] === LIGHT_JOINT) { x += P[i * 3]; y += P[i * 3 + 1]; n++; }
+  return n ? [x / n, y / n] : null;
+}
+
+// How far this bike's saddle sits from the stock road bike's (the plate layout is
+// measured on that one). Bike Type's MTBs reuse the stock saddle + light, shifted,
+// and its gravel bike is a stretched stock bike, so the light shows the shift.
+function plateShift(model) {
+  let p = plateShifts.get(model);
+  if (!p) {
+    p = (async () => {
+      if (model === 'Canyon') return [0, 0];
+      if (model === 'TerraRecumbent') return RECUMBENT_SHIFT;
+      const catalog = mods.bikeModels;
+      if (!catalog?.[model]?.src || !catalog.Canyon?.src) return null;
+      const [stock, bike] = await Promise.all([mods.loadGlb(catalog.Canyon.src), mods.loadGlb(catalog[model].src)]);
+      const a = lightCentre(stock), b = lightCentre(bike);
+      if (!a || !b) return null;
+      return [b[0] - a[0], b[1] - a[1]];
+    })().catch(e => {
+      logOnce('shift:' + model, 'Race Bib: no saddle plate position for bike ' + model, String(e));
+      return null;
+    });
+    plateShifts.set(model, p);
+  }
+  return p;
+}
+
+// GPU geometry for this bike model: undefined while measuring, null = no plate.
+function plateGeometryFor(model) {
+  if (plateGeometries.has(model)) return plateGeometries.get(model);
+  plateGeometries.set(model, undefined);
+  plateShift(model).then(shift => {
+    if (ended || plateGeometries.get(model) !== undefined) return;
+    if (!shift) { plateGeometries.set(model, null); return; }
+    const { P, M } = shiftPlate(shift[0], shift[1], PLATE_POSTS[model]);
+    const m = plateMesh(P, M);
+    plateGeometries.set(model, mods.createGeometry(engine.device, featScope, {
+      label: 'race_bib_plate', vertices: [m.positions, m.normals, m.uvs, m.skin], indices: m.indices,
+    }));
+    if (model !== 'Canyon') terra.log('Race Bib: saddle plate on ' + model + ' shifted by ' + shift.map(v => v.toFixed(3)).join(', '));
+  }).catch(e => {
+    plateGeometries.set(model, null);
+    logOnce('geom:' + model, 'Race Bib: could not build a saddle plate for ' + model, String(e));
+  });
+  return undefined;
+}
+
+function unapplyPlate(st) {
+  const p = st.plate;
+  p.scope?.release();
+  p.scope = null;
+  p.group = null;
+  p.draw = null;
+  p.key = null;
+}
+
+function buildPlate(st, key, name, geometry) {
+  const p = st.plate;
+  try {
+    const canvas = makeCanvas(PLATE_TEX, PLATE_TEX);
+    paintPlateTexture(canvas.getContext('2d'), PLATE_TEX, bibOpts(name), makeCanvas);
+    const { scope, group } = uploadGroup(canvas, PLATE_TEX);
+    const bike = st.bike;
+    // Group 1 is the bike's own bones + material, so the plate follows the frame
+    // and is lit like the bike.
+    const draw = mods.createDraw({
+      pipeline: 'skinned', geometry,
+      groups: { 1: bike.groups[1], 3: group },
+      shadowGroups: bike.shadowGroups, bounds: bike.bounds,
+    });
+    p.scope?.release();
+    Object.assign(p, { scope, group, draw, key });
+  } catch (e) {
+    p.failedKey = key;
+    logOnce('plate', 'Race Bib: could not build a saddle plate', String(e && e.stack || e));
+  }
 }
 
 function listRiders(rc) {
@@ -177,52 +276,87 @@ function tick(rq) {
   const rc = window.btApp && window.btApp.riderController;
   if (!Array.isArray(draws) || !rc) return;
   const here = (rc.focalRider || rc.ego)?.sim?.position;
+  const onJersey = S.placement !== 'Saddle plate';
+  const onPlate = S.placement === 'Saddle plate' || S.placement === 'Both';
   let riders = null, active = 0, started = 0;
-  for (const st of states.values()) if (st.group) active++;
+  const plates = [];
+  for (const st of states.values()) if (st.group || st.plate.group) active++;
 
   for (let i = 0; i < draws.length - 1; i++) {
     const d = draws[i];
     if (!d || d.pipeline !== 'skinned' || !d.bounds || draws[i + 1].bounds !== d.bounds || !d.groups) continue;
-    i++; // the next draw is this rider's bike
+    const bike = draws[++i]; // the next draw is this rider's bike
     let st = states.get(d);
     if (!st) {
       riders ??= listRiders(rc);
       const rider = riderAt(d.bounds, riders);
       if (!rider) continue;
-      st = { draw: d, rider, scope: null, group: null, gameGroup: null, key: null, wantKey: null, building: false };
+      let model = 'Canyon';
+      try { model = mods.getBikeModelName ? mods.getBikeModelName(rider) : 'Canyon'; } catch (e) { /* keep stock */ }
+      st = { draw: d, bike, rider, model, scope: null, group: null, gameGroup: null, key: null, wantKey: null, building: false,
+        plate: { scope: null, group: null, draw: null, key: null, failedKey: null } };
       states.set(d, st);
     }
     st.seen = frameNo;
 
     const r = st.rider;
-    const range = st.group ? S.range * 1.25 : S.range; // hysteresis
+    const has = !!(st.group || st.plate.group);
+    const range = has ? S.range * 1.25 : S.range; // hysteresis
     const mine = r === rc.ego;
     const name = (mine && !S.showMine) ? '' : bibName(r);
-    const want = name && (mine || S.range === 0 || dist(here, r.sim.position) <= range) && (st.group || active < S.maxBibs);
+    const want = name && (mine || S.range === 0 || dist(here, r.sim.position) <= range) && (has || active < S.maxBibs);
     if (!want) {
-      if (st.group) { unapply(st); active--; }
+      if (has) active--;
+      if (st.group) unapply(st);
+      if (st.plate.group) unapplyPlate(st);
       st.wantKey = null;
       continue;
     }
     const key = name + '|' + rev;
-    st.wantKey = key;
-    if (st.key !== key && !st.building && st.failedKey !== key && started < 1) {
-      started++;
-      if (!st.group) active++;
-      build(st, key, name);
+    let counted = has;
+
+    // Jersey bib
+    if (onJersey) {
+      st.wantKey = key;
+      if (st.key !== key && !st.building && st.failedKey !== key && started < 1) {
+        started++;
+        if (!counted) { active++; counted = true; }
+        build(st, key, name);
+      }
+      // The game re-binds its own texture when a jersey image arrives; take the slot back.
+      if (st.group && d.groups[3] !== st.group) {
+        st.gameGroup = d.groups[3];
+        d.groups[3] = st.group;
+      }
+    } else if (st.group || st.building) {
+      unapply(st);
     }
-    // The game re-binds its own texture when a jersey image arrives; take the slot back.
-    if (st.group && d.groups[3] !== st.group) {
-      st.gameGroup = d.groups[3];
-      d.groups[3] = st.group;
+
+    // Saddle plate (not on the rowing / running rigs)
+    if (onPlate && !r.sim.rowing && !r.sim.onFoot && bike.groups && bike.groups[1]) {
+      const p = st.plate;
+      const geometry = p.key !== key ? plateGeometryFor(st.model) : null;
+      if (geometry && p.failedKey !== key && started < 1) {
+        started++;
+        if (!counted) { active++; counted = true; }
+        buildPlate(st, key, name, geometry);
+      }
+      if (p.draw) {
+        p.draw.castsShadow = bike.castsShadow;
+        plates.push(p.draw);
+      }
+    } else if (st.plate.group) {
+      unapplyPlate(st);
     }
   }
+  for (const p of plates) draws.push(p);
 
   if (frameNo % 60 === 0) {
     for (const [d, st] of states) {
       if (frameNo - st.seen > KEEP_UNSEEN) {
         st.dropped = true;
         unapply(st);
+        unapplyPlate(st);
         states.delete(d);
       }
     }
@@ -244,7 +378,7 @@ function waitForBT(ms = 60000) {
 }
 
 function stopAll() {
-  for (const st of states.values()) { st.dropped = true; unapply(st); }
+  for (const st of states.values()) { st.dropped = true; unapply(st); unapplyPlate(st); }
   states.clear();
 }
 
@@ -280,7 +414,13 @@ if (bt && !ended) {
     let imgUrl = null;
     try { imgUrl = globalThis.__modules.require(IMG_URL).imgUrl; } catch (e) { /* jersey_url still works */ }
     if (typeof appearance.paintRider !== 'function') throw new Error('paintRider not found');
-    mods = { paintRider: appearance.paintRider, imgUrl };
+    let draw = {};
+    try { draw = globalThis.__modules.require(DRAW); } catch (e) { terra.log('Race Bib: saddle plate unavailable', String(e)); }
+    let bikes = {}, glb = {};
+    try { bikes = globalThis.__modules.require(BIKE_MODELS); } catch (e) { /* stock bike only */ }
+    try { glb = globalThis.__modules.require(GLB); } catch (e) { /* stock bike only */ }
+    mods = { paintRider: appearance.paintRider, imgUrl, createDraw: draw.createDraw, createGeometry: draw.createGeometry,
+      getBikeModelName: bikes.getBikeModelName, bikeModels: bikes.default, loadGlb: glb.loadGlb };
   } catch (e) {
     terra.log('Race Bib: game rider modules not found (game update?)', String(e));
   }
@@ -291,6 +431,7 @@ if (bt && !ended) {
       for (const st of states.values()) st.dropped = true;
       states.clear();
       sampler = null;
+      plateGeometries.clear();
       failed = false;
       featScope = scope;
       engine = env.engine;
