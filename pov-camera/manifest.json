@@ -1,0 +1,82 @@
+{
+  "id": "pov-camera",
+  "name": "POV Camera",
+  "version": "0.2.0",
+  "description": "First-person camera tweaks: a wider, action-camera field of view and your own arms in view.",
+  "matches": [
+    "https://biketerra.com/ride*"
+  ],
+  "js": [
+    "main.js"
+  ],
+  "enabled": true,
+  "settings": [
+    {
+      "key": "fov",
+      "label": "Field of view (horizontal °)",
+      "type": "number",
+      "default": 110,
+      "description": "The game's own first-person view is about 91° on a 16:9 window. Action cameras are roughly 110-120°. 0 = game default."
+    },
+    {
+      "key": "showBody",
+      "label": "Show my arms",
+      "type": "checkbox",
+      "default": true,
+      "description": "Draws your rider in first person (the game normally hides it)."
+    },
+    {
+      "key": "near",
+      "label": "Near clip (m)",
+      "type": "number",
+      "default": 0.03,
+      "description": "How close to the eye things are still drawn. The game uses 0.2 m, which cuts open your arms. 0 = game default."
+    },
+    {
+      "key": "mount",
+      "label": "Camera mount",
+      "type": "select",
+      "default": "Chest",
+      "options": [
+        "Chest",
+        "Game eye"
+      ],
+      "description": "Chest = on your rider's chest, so it moves when you lean, stand or sprint. Game eye = the game's fixed eye point above the bike."
+    },
+    {
+      "key": "chestForward",
+      "label": "Chest mount forward (m)",
+      "type": "number",
+      "default": 0,
+      "description": "Fine-tunes the chest mount: forward from 3 cm in front of the chest."
+    },
+    {
+      "key": "chestDown",
+      "label": "Chest mount down (m)",
+      "type": "number",
+      "default": 0,
+      "description": "Fine-tunes the chest mount: down. Negative = up."
+    },
+    {
+      "key": "forward",
+      "label": "Camera forward (m) — game eye mount",
+      "type": "number",
+      "default": 0.08,
+      "description": "Only with \"Game eye\" mount: moves the camera forward from the game's eye point."
+    },
+    {
+      "key": "down",
+      "label": "Camera down (m) — game eye mount",
+      "type": "number",
+      "default": 0.05,
+      "description": "Only with \"Game eye\" mount: moves the camera down. Negative = up."
+    },
+    {
+      "key": "tilt",
+      "label": "Camera tilt down (°)",
+      "type": "number",
+      "default": 8,
+      "description": "Points the first-person camera down. Negative = up. 0 = game default."
+    }
+  ]
+}
