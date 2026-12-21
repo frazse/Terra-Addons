@@ -161,6 +161,11 @@ const DEG = Math.PI/180;
 const STAND_LEAN = 11*DEG;
 // MTB aero tuck (at full 'drops'): hands this far from the bar centre,
 // elbows bent and tucked in.
+// Sprinting keeps the grip of 0.1.24: less elbow flare, the thumb hanging
+// lower and no wrist limit (wristLimit 0), so the hands
+// stay locked on the grips while the game rocks the bike under the rider
+// instead of following the swinging forearms and turning in.
+const SPRINT_GRIP = {flare:15*DEG, thumbDown:.35, forearmShare:.5};
 const AERO = {gripZ:.15, elbowBend:70*DEG, flare:5*DEG, thumbDown:-.25, splay:0, lean:5*DEG};
 // Flat-bar grip shape (metres / radians).
 const GRIP = {pitch:.45, splay:.15, thumbDown:0, palmHeight:.021, palmDepth:.108,
@@ -185,6 +190,7 @@ function alignMountainBikeGrips(pose, type) {
   // Fast seated riding: the game drops the road rider onto the drops; on
   // the MTB tuck instead (lower torso, bent elbows, hands toward the stem).
   const aero = aeroAmount(rider,byName,bike);
+  const sprint = sprintAmount(rider,byName,bike);
   const base = bike.bones[JOINT.frame].parent?.worldMatrix;
   const offset = add(geometry.riderShift,geometry.riderDrop);
   const carry = base ? matrixProduct(frame,matrixProduct([1,0,0,0, 0,1,0,0, 0,0,1,0, ...offset,1],inverseRig(base)))
@@ -202,7 +208,10 @@ function alignMountainBikeGrips(pose, type) {
   // of the grip one segment at a time and the thumb closes underneath.
   const P = aero > 0 ? {...GRIP, elbowBend:GRIP.elbowBend+(AERO.elbowBend-GRIP.elbowBend)*aero,
     flare:GRIP.flare+(AERO.flare-GRIP.flare)*aero, thumbDown:GRIP.thumbDown+(AERO.thumbDown-GRIP.thumbDown)*aero,
-    splay:GRIP.splay+(AERO.splay-GRIP.splay)*aero} : GRIP;
+    splay:GRIP.splay+(AERO.splay-GRIP.splay)*aero} : sprint > 0 ? {...GRIP,
+    flare:GRIP.flare+(SPRINT_GRIP.flare-GRIP.flare)*sprint, thumbDown:GRIP.thumbDown+(SPRINT_GRIP.thumbDown-GRIP.thumbDown)*sprint,
+    forearmShare:GRIP.forearmShare+(SPRINT_GRIP.forearmShare-GRIP.forearmShare)*sprint,
+    wristLimit:1-sprint} : GRIP;
   const turn = (v,axis,a) => add(add(mul(v,Math.cos(a)),mul(cross(axis,v),Math.sin(a))),mul(axis,dot(axis,v)*(1-Math.cos(a))));
   const reject = (v,axis) => sub(v,mul(axis,dot(v,axis)));
   const steerVector = v => unit(matrixVector(steer,v));
@@ -277,11 +286,12 @@ function gripArms(rider, byName, handFrame, steerVector, P = GRIP) {
     // (the palm rolls further over the bar) until the bend is P.maxWrist.
     for (let pass = 0; pass < 3; pass++) {
       const axis = unit(sub(target,bend)), angle = Math.acos(Math.max(-1,Math.min(1,dot(F,axis))));
-      if (!(angle > P.maxWrist)) break;
+      const limit = P.wristLimit ?? 1;
+      if (!(angle > P.maxWrist) || !(limit > 0)) break;
       const pivot = cross(F,axis);
       if (Math.hypot(...pivot) < 1e-6) break;
       const back = B;
-      F = unit(turn(F,unit(pivot),angle-P.maxWrist));
+      F = unit(turn(F,unit(pivot),(angle-P.maxWrist)*limit));
       T = unit(reject(T,F));
       const b = cross(F,T);
       B = dot(b,back) >= 0 ? b : mul(b,-1);
@@ -425,11 +435,30 @@ function aeroAmount(rider, byName, bike) {
   const outer = bike.bones[JOINT.frame].parent?.parent?.worldMatrix;
   const local = i => { const at = rider.bones[i].worldMatrix.slice(12,15); return outer ? matrixPoint(inverseRig(outer),at) : at; };
   const h = local(hip), l = local(left), r = local(right);
-  // Ramp from -.080 (just below the hoods' -.065..-.073 range) to -.171.
-  const drop = (-.080-((l[1]+r[1])/2-h[1]))/.091;
-  const seated = (.30-h[0])/.06;
-  const amount = Math.max(0,Math.min(1,drop))*Math.max(0,Math.min(1,seated));
+  // Ramp from -.080 (just below the hoods' -.065..-.073 range) to -.148,
+  // three quarters of the way to the drops' -.171: the game's bend clips
+  // (lean.dropped.*, lean.knee.*) lift the hands by up to 18% of that while
+  // tucked, which must not move the grips along the bar.
+  const drop = (-.080-((l[1]+r[1])/2-h[1]))/.068;
+  // Seated the hips sit at x .204 (tucked or not); standing up moves them
+  // forward. Fade the tuck out over the first 4 cm of that, so the hands are
+  // back on the normal grips early in the rise into a sprint or standing.
+  const up = Math.max(0,Math.min(1,(.245-h[0])/.040));
+  const seated = up*up*(3-2*up);
+  const amount = Math.max(0,Math.min(1,drop))*seated;
   return Number.isFinite(amount) ? amount : 0;
+}
+
+// 1 in the game's sprint (hips ~.328 m forward in rider-root space), 0
+// seated (.204, and the tuck fades out by .245) and standing (.41).
+function sprintAmount(rider, byName, bike) {
+  const hip = byName.get('upperLeg.l');
+  if (hip === undefined) return 0;
+  const outer = bike.bones[JOINT.frame].parent?.parent?.worldMatrix;
+  const at = rider.bones[hip].worldMatrix.slice(12,15);
+  const x = (outer ? matrixPoint(inverseRig(outer),at) : at)[0];
+  const amount = Math.min(1,(x-.25)/.07,(.40-x)/.07);
+  return Number.isFinite(amount) ? Math.max(0,amount) : 0;
 }
 
 // 0 seated or sprinting, 1 standing: from the game's hip position (rider

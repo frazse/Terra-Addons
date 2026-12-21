@@ -1,3 +1,8 @@
+## 0.1.36
+- Sprinting: the hands stay locked on the grips again while the game rocks the bike from side to side. Since 0.1.25 they had twisted inward and slid along the bar. Sprinting now uses the same grip as 0.1.24; seated and standing riding are unchanged.
+- Aero tuck: the hands no longer slide along the bar when you lean into bends while tucked.
+- Aero tuck: when you stand up to sprint or climb from the tuck, the hands move back to the normal grips early in the rise instead of staying on the narrow tuck grip.
+
 ## 0.1.32
 - New mountain-bike aero tuck: when the game switches to its "drops" riding pose at speed, the mountain biker instead bends forward a little, moves the hands in towards the stem and tucks the elbows in close to the body. Normal seated, standing and sprint riding are unchanged.
 
