@@ -50,8 +50,10 @@ function createFocalOutline(log) {
       if (draw?.pipeline !== 'skinned' || draw.shadowOnly || !draw.groups?.[1] ||
           !buffers?.indexBuffer || !buffers.vertexBuffers?.length || draw.instances || !(bounds?.length >= 6) ||
           (boundsOwners.has(bounds) && boundsOwners.get(bounds) !== rider)) continue;
-      if (!groups.has(bounds)) groups.set(bounds, []);
-      groups.get(bounds).push(draw);
+      // riders.js pushes each rider's body draw first, then the bike (and other
+      // addons' extras, e.g. a saddle plate) sharing the same bounds. Outline
+      // the avatar only: keep the first draw per bounds.
+      if (!groups.has(bounds)) groups.set(bounds, [draw]);
     }
     const ox = fs?.origin?.[0] ?? 0, oz = fs?.origin?.[1] ?? 0;
     const others = [controller.ego, controller.focalRider, ...(controller.riders ?? [])]

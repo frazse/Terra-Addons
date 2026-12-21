@@ -20,6 +20,7 @@
     droneSpeedShortcuts: true,
     droneAvoidObstacles: false,
     droneTeleportFlyover: false,
+    droneStyle: 'gimbal',   // 'gimbal' | 'fpv'
     framingMode: 'auto',     // 'fixed' | 'auto'
     trackMode: 'cluster',    // 'cluster' | 'dom'
     clusterRadius: 25,
@@ -137,15 +138,30 @@
     return null;
   }
 
+  // sim.midPosition is only written by the game's full rider update. Riders
+  // other than the focal one get a full update every 33 ms near the focal rider
+  // and as rarely as every 1.5 s further away (rider-manager.js updateRider);
+  // in between the game only dead-reckons sim.position (+ dx/dz, grade).
+  // Reading midPosition therefore stair-steps the camera, so rebuild it from
+  // the live position the same way updateMotion does (0.6 wheelbase ahead).
+  function liveMidPosition(sim) {
+    const p = sim?.position, wb = sim?.bikeMetrics?.wheelBase;
+    if (!p || ![p.x, p.y, p.z, wb, sim.dx, sim.dz].every(Number.isFinite)) return sim?.midPosition ?? null;
+    const along = 0.6 * wb * (Number.isFinite(sim.cosGrade) ? sim.cosGrade : 1);
+    const grade = Number.isFinite(sim.grade) ? sim.grade : 0;
+    return { x: p.x + sim.dx * along, y: p.y + grade * along, z: p.z + sim.dz * along };
+  }
+
   function allBtRiders(rc) {
     const list = [];
     const seen = new Set();
     const push = (r, isFocal) => {
-      if (!r || !r.sim || !r.sim.midPosition) return;
+      if (!r || !r.sim) return;
       if (r._isTerraGhost) return;
       if (seen.has(r)) return;
       seen.add(r);
-      const p = r.sim.midPosition;
+      const p = liveMidPosition(r.sim);
+      if (!p) return;
       if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return;
       list.push({
         r,
@@ -947,6 +963,8 @@
     if (e.key === 'Control' || e.key === 'Meta') {
       document.body.classList.add('gs-ctrl-held');
       markDetectedHeaders();
+    } else if (e.code === 'F8' && !e.repeat && flightLog.size) {
+      saveFlightLog();
     } else if (e.key === 'Escape') {
       if (state.active) {
         stopGroupSpectate();
@@ -968,6 +986,15 @@
   // ---- Camera override via btApp.camera.update (single call per frame; syncs 3D, tiles, and 2D nameplates) ----
   let hookedCam = null;
   let prevCamUpdate = null;
+  // Game clock: the game advances riders with its own frame dt
+  // (riderController.update, sub-stepped). Flying the drone on that same
+  // clock keeps rider and camera in lock-step; wall-clock time drifts from
+  // it by up to a frame, which made the rider jump on screen.
+  let hookedRc = null;
+  let prevRcUpdate = null;
+  let wrappedRcUpdate = null;
+  let gameDtAcc = 0;
+  let gameDtAt = 0;
   let wrappedCamUpdate = null;
   let hookedEng = null;
   let prevRender = null;
@@ -998,6 +1025,8 @@
 
   function groupMemberSignature(grp) {
     if (!grp) return '';
+    // Soft membership already fades riders in/out continuously.
+    if (grp.soft) return `${S.framingMode}:soft`;
     if (Array.isArray(grp.selected) && grp.selected.length) {
       const ids = grp.selected.map((m, idx) => m.key || (m.r ? String(riderIdOf(m.r) || idx) : String(idx)));
       ids.sort();
@@ -1026,8 +1055,20 @@
       return Math.min(0.1, Math.max(0.001, overrideDt));
     }
     const now = nowMs();
-    const dt = state.lastFrameAt > 0 ? (now - state.lastFrameAt) / 1000 : (1 / 60);
+    let dt = state.lastFrameAt > 0 ? (now - state.lastFrameAt) / 1000 : (1 / 60);
     state.lastFrameAt = now;
+    // Prefer the game's own dt (what the riders actually moved by) while the
+    // riderController hook is live and fed recently.
+    if (hookedRc && gameDtAt > 0 && now - gameDtAt < 500) {
+      dt = gameDtAcc > 0 ? gameDtAcc : 0.001;
+      state.frameClock = 'game';
+    } else {
+      state.frameClock = 'wall';
+    }
+    gameDtAcc = 0;
+    // Real time since the last frame (a hitch can be several hundred ms).
+    // Anything that measures speed must divide by this, not the capped dt.
+    state.frameElapsed = Math.min(0.5, Math.max(0.001, dt));
     return Math.min(0.1, Math.max(0.001, dt));
   }
 
@@ -1041,7 +1082,7 @@
 
   function soloDroneGroup(rc) {
     const rider = rc?.focalRider || rc?.ego;
-    const pos = rider?.sim?.midPosition;
+    const pos = rider?.sim ? liveMidPosition(rider.sim) : null;
     if (!pos || ![pos.x, pos.y, pos.z].every(Number.isFinite)) return null;
     return { solo: true, center: pos, focalPos: pos, routeRider: rider,
       count: 1, spread: 0, selected: [] };
@@ -1049,6 +1090,108 @@
 
   function cameraTrackingActive() {
     return state.active || state.exiting || soloDroneEnabled() || !!state.drone;
+  }
+
+  // ---- Soft group membership (camera framing only) ----
+  // The tracked group itself stays discrete (single-linkage clusters). For the
+  // camera, each rider instead gets a weight that fades in and out:
+  //  - from their gap to the group, looked ahead by how fast that gap changes,
+  //    so a rider losing ground starts fading before the radius and a rider
+  //    bridging across fades in early;
+  //  - riders passing (or being passed) at a large speed difference never count;
+  //  - weights ease over ~1.2 s, and framing uses them (weighted centre, spread
+  //    and screen fit), so riders joining/leaving no longer make the camera jump.
+  const SOFT_GROUP = {
+    fullIn: 0.8, gone: 1.1,    // x clusterRadius: weight 1 below, 0 above
+    lookahead: 1.5,           // s of gap change counted ahead
+    passFrom: 2.5, passTo: 4, // m/s speed difference: fade, then ignore
+    ease: 1.2,                // s weight easing
+  };
+  function smoothstep(a, b, x) {
+    const t = clamp((x - a) / (b - a), 0, 1);
+    return t * t * (3 - 2 * t);
+  }
+  function softenGroup(rc, grp) {
+    const soft = state.softGroup ??= { riders: new Map(), stamp: 0, activatedAt: null };
+    const stamp = nowMs();
+    // Real elapsed time (a hitch must not read as a fast gap change).
+    const dt = soft.stamp ? clamp((stamp - soft.stamp) / 1000, 0.001, 0.5) : 1 / 60;
+    soft.stamp = stamp;
+    const restart = soft.activatedAt !== state.activatedAt;
+    if (restart) { soft.riders.clear(); soft.activatedAt = state.activatedAt; }
+
+    const radius = clamp(S.clusterRadius, 3, 200);
+    const core = grp.selected.filter((m) => !m.culled || m.isFocal);
+    if (!core.length) return grp;
+    const pathId = (core.find((m) => m.isFocal) || core[0]).pathId;
+    const reach2 = (radius * 2) ** 2;
+    const dist = (a, b) => Math.hypot(a.pos.x - b.pos.x, a.pos.y - b.pos.y, a.pos.z - b.pos.z);
+    // Core members plus anyone on the same path within 2x radius of one.
+    const candidates = [...core];
+    for (const e of allBtRiders(rc)) {
+      if (e.culled || e.pathId !== pathId || candidates.some((c) => c.r === e.r)) continue;
+      if (core.some((m) => (m.pos.x - e.pos.x) ** 2 + (m.pos.y - e.pos.y) ** 2 + (m.pos.z - e.pos.z) ** 2 <= reach2)) {
+        candidates.push(e);
+      }
+    }
+    // Group speed seen by a rider = mean speed of the *other* core riders, so a
+    // passer doesn't drag the reference toward itself.
+    const coreSpeed = core.map((m) => ({ r: m.r, v: +m.r.sim?.speed })).filter((m) => Number.isFinite(m.v));
+    const groupSpeedFor = (r) => {
+      let sum = 0, n = 0;
+      for (const m of coreSpeed) if (m.r !== r) { sum += m.v; n++; }
+      return n ? sum / n : null;
+    };
+    const blend = (tau) => 1 - Math.exp(-dt / tau);
+
+    const seen = new Set();
+    let sw = 0, sx = 0, sy = 0, sz = 0;
+    const weighted = [];
+    for (const e of candidates) {
+      seen.add(e.r);
+      let st = soft.riders.get(e.r);
+      if (!st) { st = { w: restart ? null : 0, rate: 0, rel: null, gap: null }; soft.riders.set(e.r, st); }
+      let raw = 1;
+      if (!e.isFocal) {
+        let gap = Infinity;
+        for (const m of core) if (m.r !== e.r) gap = Math.min(gap, dist(e, m));
+        if (!Number.isFinite(gap)) gap = 0;
+        if (st.gap !== null) st.rate += (clamp((gap - st.gap) / dt, -15, 15) - st.rate) * blend(0.6);
+        st.gap = gap;
+        const speed = +e.r.sim?.speed, ref = groupSpeedFor(e.r);
+        if (Number.isFinite(speed) && ref !== null) {
+          const rel = speed - ref;
+          st.rel = st.rel === null ? rel : st.rel + (rel - st.rel) * blend(0.8);
+        }
+        const ahead = Math.max(0, gap + clamp(st.rate, -6, 6) * SOFT_GROUP.lookahead);
+        raw = (1 - smoothstep(SOFT_GROUP.fullIn * radius, SOFT_GROUP.gone * radius, ahead)) *
+          (1 - smoothstep(SOFT_GROUP.passFrom, SOFT_GROUP.passTo, Math.abs(st.rel ?? 0)));
+      }
+      st.w = st.w === null ? raw : st.w + (raw - st.w) * blend(SOFT_GROUP.ease);
+      if (st.w > 0.001) {
+        sw += st.w; sx += e.pos.x * st.w; sy += e.pos.y * st.w; sz += e.pos.z * st.w;
+        weighted.push({ e, w: st.w });
+      }
+    }
+    for (const r of soft.riders.keys()) if (!seen.has(r)) soft.riders.delete(r);
+    if (sw < 1e-3) return grp;
+
+    const center = { x: sx / sw, y: sy / sw, z: sz / sw };
+    let spread = 0;
+    const framing = [];
+    for (const { e, w } of weighted) {
+      spread = Math.max(spread, w * Math.hypot(e.pos.x - center.x, e.pos.y - center.y, e.pos.z - center.z));
+      // A fading rider is pulled toward the centre in proportion to its weight,
+      // so the screen fit shrinks/grows continuously.
+      if (w > 0.02) {
+        framing.push({ ...e, w, pos: {
+          x: center.x + (e.pos.x - center.x) * w,
+          y: center.y + (e.pos.y - center.y) * w,
+          z: center.z + (e.pos.z - center.z) * w,
+        } });
+      }
+    }
+    return { ...grp, center, spread, framing, softCount: sw, soft: true };
   }
 
   function resolveCameraGroup() {
@@ -1064,7 +1207,12 @@
     const candidate = group?.waitingForFocal ? group.focalCandidate :
       group?.focalInSelected ? null : group?.idealFocal;
     if (candidate) setTimeout(() => { try { ensureFocalInGroup(rc, candidate, false); } catch {} }, 0);
-    return group?.center && group?.focalPos ? group : undefined;
+    if (!group?.center || !group?.focalPos) return undefined;
+    try {
+      return group.waitingForFocal ? group : softenGroup(rc, group);
+    } catch (e) {
+      return group;
+    }
   }
 
   function computeShiftedWorldPos(origWp, bx, by, bz, grp, overrideDt, screenFraming) {
@@ -1112,9 +1260,9 @@
     const targetOffZ = grp.center.z - grp.focalPos.z;
     // Auto framing reacts to pack width, independent of which rider is ahead.
     let spread = grp.spread;
-    if (droneGroup && grp.selected?.length) {
+    if (droneGroup && (grp.framing ?? grp.selected)?.length) {
       spread = 0;
-      for (const rider of grp.selected) {
+      for (const rider of grp.framing ?? grp.selected) {
         spread = Math.max(spread, Math.hypot(rider.pos.x - grp.center.x, rider.pos.z - grp.center.z));
       }
     }
@@ -1574,31 +1722,87 @@
     shot.z = nextZ - shot.along * shot.tz;
   }
 
-  function updateDroneBank(drone, rightX, rightZ, dt, riderSpeed) {
-    const current = drone.velocity;
-    const bank = drone.bank ??= { vx: current.x, vz: current.z, roll: 0 };
-    const blend = 1 - Math.exp(-dt / 0.18);
-    const dvx = (current.x - bank.vx) * blend;
-    const dvz = (current.z - bank.vz) * blend;
-    bank.vx += dvx;
-    bank.vz += dvz;
-    const speed = Math.hypot(bank.vx, bank.vz);
-    let target = 0;
-    if (speed > 0.3) {
-      // Only lateral acceleration banks the drone. Speeding up or slowing
-      // down along a straight line leaves the horizon level.
-      const tx = bank.vx / speed, tz = bank.vz / speed;
-      const lateral = (dvx * tz - dvz * tx) / dt;
-      const screenRight = tz * rightX - tx * rightZ;
-      // Rider speed is in m/s. Keep low-speed reframing subdued even
-      // when the camera briefly accelerates faster than its subject.
-      const pace = clamp(((Number.isFinite(riderSpeed) ? riderSpeed : speed) - 0.5) / 9.5, 0, 1);
-      const bankScale = 0.20 + 0.80 * pace * pace * (3 - 2 * pace);
-      target = clamp(lateral * screenRight * 0.05, -0.22, 0.22) * bankScale *
-        clamp((speed - 0.3) / 1.2, 0, 1);
+  // Drone flight model. A follow drone matches its subject's velocity and holds
+  // its set distance; a bare spring would trail by velocity x smoothTime
+  // (8 m at 36 km/h). Speed and acceleration are capped like a real airframe.
+  const DRONE_STYLES = {
+    // Cinematic drone: 3-axis gimbal keeps the horizon level; the operator's
+    // aim lags a little behind changes.
+    gimbal: { maxAccel: 9, maxSpeed: 32, aimLag: 0.16, drift: 0.05, tilt: 0 },
+    // FPV: camera fixed to the frame, so it banks and pitches with acceleration.
+    fpv: { maxAccel: 22, maxSpeed: 40, aimLag: 0.07, drift: 0.09, tilt: 0.85 },
+  };
+  function droneStyle() {
+    return DRONE_STYLES[S.droneStyle] || DRONE_STYLES.gimbal;
+  }
+
+  // Filtered velocity of a moving point; resets on jumps (relocation, focal swap).
+  function trackVelocity(track, point, dt) {
+    const v = track.v ??= { x: 0, y: 0, z: 0 };
+    const last = track.last;
+    track.last = { x: point.x, y: point.y, z: point.z };
+    if (!last || !(dt > 0)) return v;
+    const dx = point.x - last.x, dy = point.y - last.y, dz = point.z - last.z;
+    // A jump (relocation, focal swap) is not motion: keep the last estimate.
+    if (Math.hypot(dx, dy, dz) > 45 * dt + 1.5) return v;
+    const k = 1 - Math.exp(-dt / 0.25);
+    v.x += (dx / dt - v.x) * k;
+    v.y += (dy / dt - v.y) * k;
+    v.z += (dz / dt - v.z) * k;
+    return v;
+  }
+
+  // Unit road direction around the rider's place on the route (+ `along`
+  // metres, where the drone is), from the dense route points: no rider weave.
+  function droneRoadTangent(sim, along = 0) {
+    const path = sim?.currentPath, distance = sim?.currentPathDistance;
+    if (!path || !Number.isFinite(distance)) return null;
+    const route = getDroneRoute(path);
+    if (!route || route.points.length < 2) return null;
+    const d = distance + (Number.isFinite(along) ? along : 0);
+    const a = sampleDroneRoute(route.points, d - 4), b = sampleDroneRoute(route.points, d + 4);
+    const dx = b.x - a.x, dz = b.z - a.z, length = Math.hypot(dx, dz);
+    return length > 0.5 ? { x: dx / length, z: dz / length } : null;
+  }
+
+  // Cap the horizontal acceleration and speed of one flight step.
+  function limitDroneStep(drone, before, beforeVel, dt, style) {
+    const p = drone.position, v = drone.velocity;
+    let vx = (p.x - before.x) / dt, vz = (p.z - before.z) / dt;
+    let ax = vx - beforeVel.x, az = vz - beforeVel.z;
+    const dv = Math.hypot(ax, az), maxDv = style.maxAccel * dt;
+    if (dv > maxDv) { ax *= maxDv / dv; az *= maxDv / dv; }
+    vx = beforeVel.x + ax; vz = beforeVel.z + az;
+    const speed = Math.hypot(vx, vz);
+    if (speed > style.maxSpeed) { vx *= style.maxSpeed / speed; vz *= style.maxSpeed / speed; }
+    p.x = before.x + vx * dt; p.z = before.z + vz * dt;
+    v.x = vx; v.z = vz;
+  }
+
+  // FPV attitude: a quad tilts into its acceleration (atan(a / g)), banking
+  // into sideways acceleration and pitching nose-down when speeding up.
+  // The tilt follows the flight model's own acceleration (capped by the
+  // airframe limits), not the rendered position: ground clearance, the leash
+  // and relocations move the camera without the airframe accelerating.
+  function updateDroneAttitude(drone, accel, rightX, rightZ, dt, style) {
+    const att = drone.attitude ??= { roll: 0, pitch: 0, acc: { x: 0, z: 0 } };
+    if (accel && dt > 0) {
+      const k = 1 - Math.exp(-dt / 0.12);
+      att.acc.x += (accel.x - att.acc.x) * k;
+      att.acc.z += (accel.z - att.acc.z) * k;
     }
-    bank.roll += (target - bank.roll) * (1 - Math.exp(-dt / 0.28));
-    return bank.roll;
+    let roll = 0, pitch = 0;
+    if (style.tilt > 0) {
+      const side = att.acc.x * rightX + att.acc.z * rightZ;
+      // camera forward on the ground plane: right (1,0,0) -> forward (0,0,-1)
+      const ahead = att.acc.x * rightZ - att.acc.z * rightX;
+      roll = clamp(Math.atan(side / 9.81) * style.tilt, -0.45, 0.45);
+      pitch = clamp(Math.atan(ahead / 9.81) * style.tilt, -0.35, 0.35);
+    }
+    const k = 1 - Math.exp(-dt / 0.1);
+    att.roll += (roll - att.roll) * k;
+    att.pitch += (pitch - att.pitch) * k;
+    return att;
   }
 
   const obstacleTiles = new WeakMap();
@@ -1966,10 +2170,46 @@
     return y;
   }
 
+  // Flight recorder (diagnostics): the last ~25 s of drone frames, saved to
+  // ~/Downloads/Terra with F8 so a glitch can be replayed offline.
+  const flightLog = { frames: new Array(3600), next: 0, size: 0 };
+  const r3 = (v) => (Number.isFinite(v) ? Math.round(v * 1000) / 1000 : null);
+  const p3 = (p) => (p ? [r3(p.x), r3(p.y), r3(p.z)] : null);
+  function recordFlight(entry) {
+    flightLog.frames[flightLog.next] = entry;
+    flightLog.next = (flightLog.next + 1) % flightLog.frames.length;
+    flightLog.size = Math.min(flightLog.size + 1, flightLog.frames.length);
+  }
+  function saveFlightLog() {
+    const n = flightLog.size, len = flightLog.frames.length;
+    const frames = [];
+    for (let i = 0; i < n; i++) frames.push(flightLog.frames[(flightLog.next - n + i + len) % len]);
+    const data = { addon: 'group-spectate', settings: { ...S }, savedAt: new Date().toISOString(), frames };
+    const name = `drone-log-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+    const bytes = new TextEncoder().encode(JSON.stringify(data));
+    Promise.resolve(terra.files?.save?.(name, bytes))
+      .then((path) => { log('drone log saved', path ?? name); flashNotice(`Drone log saved: ${name}`); })
+      .catch((e) => { log('drone log save failed', e); flashNotice('Drone log save failed'); });
+  }
+  function flashNotice(text) {
+    try {
+      const el = document.createElement('div');
+      el.textContent = text;
+      el.style.cssText = 'position:fixed;left:50%;top:4rem;transform:translateX(-50%);z-index:99999;' +
+        'background:var(--overlay-4,#0008);color:#fff;padding:0.5rem 0.9rem;border-radius:var(--radius-md,0.5rem);' +
+        'font-size:0.9rem;pointer-events:none';
+      document.body.appendChild(el);
+      setTimeout(() => el.remove(), 2500);
+    } catch {}
+  }
+
   function computeCameraPose(origWp, rotation, grp, projection) {
     const dt = computeFrameDt();
+    // Flight and velocity estimates run on real elapsed time, so a frame
+    // hitch neither makes the pack look faster nor leaves the drone behind.
+    let fdt = state.frameElapsed ?? dt;
     const [bx, by, bz] = [rotation[6], rotation[7], rotation[8]];
-    const screenFraming = projection && grp && !grp.solo && grp.selected?.length &&
+    const screenFraming = projection && grp && !grp.solo && (grp.framing ?? grp.selected)?.length &&
       S.cameraBehavior === 'drone' && S.framingMode === 'auto';
     const target = computeShiftedWorldPos(origWp, bx, by, bz, grp, dt, screenFraming);
     const follows = grp && (grp.solo || S.cameraBehavior === 'drone');
@@ -1989,6 +2229,23 @@
       nativeHeightCorrection: 0,
       aimHeight: null,
     };
+    // A long stall (the game froze, then moved the riders metres at once) is
+    // not something to fly through: carry the drone along with the rider and
+    // resume from there at the same speed, instead of chasing and braking.
+    const focalNow = follows ? grp.focalPos : null;
+    if (focalNow && drone.carryFrom && fdt > 0.15) {
+      const dx = focalNow.x - drone.carryFrom.x, dy = focalNow.y - drone.carryFrom.y, dz = focalNow.z - drone.carryFrom.z;
+      if (Math.hypot(dx, dy, dz) < 60) {
+        drone.position.x += dx; drone.position.y += dy; drone.position.z += dz;
+        if (drone.aimSmooth) { drone.aimSmooth.x += dx; drone.aimSmooth.z += dz; }
+        drone.singleFocus = null;
+        // Keep the speed estimates; the jump itself is not a speed sample.
+        if (drone.goalTrack) drone.goalTrack.last = null;
+        if (drone.subjectTrack) drone.subjectTrack.last = null;
+        fdt = 1 / 60;
+      }
+    }
+    drone.carryFrom = focalNow ? { x: focalNow.x, y: focalNow.y, z: focalNow.z } : null;
     const center = state.smoothCenter;
     if (grp && center) {
       // Preserve the native framing point on the optical axis, including
@@ -1998,7 +2255,7 @@
     }
 
     const stamp = nowMs();
-    const alone = follows && grp.count === 1;
+    const alone = follows && (grp.framing ? grp.framing.length : grp.count) === 1;
     if (alone) drone.singleUntil = stamp + 450;
     // Keep an explicit close-up during brief membership flicker. A rider
     // who stays in the group still gets the normal group shot.
@@ -2087,7 +2344,7 @@
           drone.groupShortcutBlend = 0;
         }
       }
-      if (grp.count > 1 && (screenFraming || state.smoothBack > 0.1)) {
+      if ((grp.framing ? grp.framing.length : grp.count) > 1 && (screenFraming || state.smoothBack > 0.1)) {
         const base = shortcut ?? origWp;
         const dx = base.x - focal.x, dz = base.z - focal.z;
         const length = Math.hypot(dx, dz);
@@ -2121,28 +2378,13 @@
       const horizontalBack = Math.hypot(bx, bz) || 1;
       const backX = bearing?.x ?? (length > 0.1 ? dx / length : bx / horizontalBack);
       const backZ = bearing?.z ?? (length > 0.1 ? dz / length : bz / horizontalBack);
-      const focal = grp.focalPos;
-      const motion = drone.screenMotion ??= { x: focal.x, z: focal.z, vx: 0, vz: 0 };
-      const moveX = focal.x - motion.x, moveZ = focal.z - motion.z;
-      motion.x = focal.x;
-      motion.z = focal.z;
-      const motionBlend = 1 - Math.exp(-dt / 0.3);
-      if (Math.hypot(moveX, moveZ) < 3) {
-        motion.vx += (moveX / dt - motion.vx) * motionBlend;
-        motion.vz += (moveZ / dt - motion.vz) * motionBlend;
-      } else {
-        motion.vx = 0;
-        motion.vz = 0;
-      }
       if (!manual) {
         const padding = clamp(0.96 - (S.pullBackFactor - 0.5) * 0.06, 0.72, 0.96);
-        // The follow spring already falls behind a moving pack. Count a
-        // portion of that space before adding a separate framing retreat.
-        const trailingSpace = clamp(-(motion.vx * backX + motion.vz * backZ) * followTime * 0.8, 0, 8);
-        const frameBase = { ...framingTarget, x: framingTarget.x + backX * trailingSpace,
-          z: framingTarget.z + backZ * trailingSpace };
-        const wanted = grp.selected.length > 1
-          ? droneScreenPullBack(frameBase, { ...aim, y: aimY }, backX, backZ, grp.selected, projection, padding)
+        // The follow spring matches the pack's speed (see the flight loop), so
+        // it no longer trails; frame from the target itself.
+        const framed = grp.framing ?? grp.selected;
+        const wanted = framed.length > 1
+          ? droneScreenPullBack(framingTarget, { ...aim, y: aimY }, backX, backZ, framed, projection, padding)
           : 0;
         const current = drone.screenBack ?? 0;
         if (wanted >= current || state.membershipBlend < 0.45) {
@@ -2196,14 +2438,31 @@
     } else {
       drone.manualOrbit = null;
     }
+    // Feed-forward: match the speed *along the road* only, so the drone holds
+    // its distance instead of trailing by velocity x smoothTime. The direction
+    // comes from the route itself: any heading taken from the rider's motion
+    // contains their weaving, and feeding that forward makes the drone copy
+    // (and overshoot) every lane drift. Sideways motion keeps the spring's
+    // smoothing. Without route data there is no feed-forward (old behaviour).
+    const style = droneStyle();
+    const goalVel = trackVelocity(drone.goalTrack ??= {}, shortcut ? flightTarget : (grp?.focalPos ?? target), fdt);
+    const road = follows ? droneRoadTangent(sim, shortcut && drone.routeShot ? drone.routeShot.along : 0) : null;
+    const alongSpeed = road ? goalVel.x * road.x + goalVel.z * road.z : 0;
+    const feed = road ? { x: road.x * alongSpeed, y: goalVel.y, z: road.z * alongSpeed } : { x: 0, y: 0, z: 0 };
+    const lead = follows && !manual ? 1 - closeFollow : 0;
+    const holding = follows && !manual && !closeFollow && drone.hold > 0 && travelTarget === target;
+    const before = { ...drone.position }, beforeVel = { ...drone.velocity };
     for (const axis of ['x', 'y', 'z']) {
-      if (follows && !manual && !closeFollow && drone.hold > 0 && travelTarget === target) {
-        drone.velocity[axis] = 0;
+      if (holding) {
+        // Corner hold: brake smoothly and pan, rather than stopping dead.
+        drone.velocity[axis] *= Math.exp(-fdt / 0.2);
+        drone.position[axis] += drone.velocity[axis] * fdt;
         drone.lag[axis] = drone.position[axis] - target[axis];
       } else if (follows) {
         const response = manual ? 0.22 : axis === 'y' ? 0.40 : followTime;
+        const goal = flightTarget[axis] + feed[axis] * response * lead;
         drone.position[axis] = smoothDampScalar(
-          drone.position[axis], flightTarget[axis], drone.velocity, axis, response, dt);
+          drone.position[axis], goal, drone.velocity, axis, response, fdt);
         drone.lag[axis] = drone.position[axis] - target[axis];
       } else {
         drone.lag[axis] *= Math.exp(-dt / 0.18);
@@ -2211,6 +2470,27 @@
         drone.velocity[axis] = 0;
       }
     }
+    // Airframe limits, except while the user drags/zooms or when the goal is
+    // far away (relocation: the glide / flyover handles those).
+    if (follows && !manual && !holding && fdt > 0 &&
+        Math.hypot(flightTarget.x - before.x, flightTarget.z - before.z) < 60) {
+      limitDroneStep(drone, before, beforeVel, fdt, style);
+      drone.lag.x = drone.position.x - target.x;
+      drone.lag.z = drone.position.z - target.z;
+    }
+    let flightAccel = null;
+    if (follows && fdt > 0) {
+      // Bounded even when the limiter is bypassed (drag, relocation).
+      flightAccel = { x: (drone.velocity.x - beforeVel.x) / fdt, z: (drone.velocity.z - beforeVel.z) / fdt };
+      const size = Math.hypot(flightAccel.x, flightAccel.z);
+      if (!Number.isFinite(size)) flightAccel = { x: 0, z: 0 };
+      else if (size > style.maxAccel) { flightAccel.x *= style.maxAccel / size; flightAccel.z *= style.maxAccel / size; }
+    }
+
+    // Dragging and zooming move the camera, not the airframe: they must not
+    // tilt the FPV view. Ease the tilt back in while the shot settles.
+    drone.tiltWeight = manual ? 0 : Math.min(1, (drone.tiltWeight ?? 1) + dt / 1.5);
+    if (flightAccel) { flightAccel.x *= drone.tiltWeight; flightAccel.z *= drone.tiltWeight; }
 
     const lag = drone.lag;
     const distance = Math.hypot(lag.x, lag.y, lag.z);
@@ -2268,13 +2548,43 @@
     }
     if (terrainGuard) clearDroneGround(worldPosition, tiles);
     drone.position = { ...worldPosition };
+    if (follows) {
+      // A hovering drone is never perfectly still: add a faint drift to the
+      // rendered position only, so it never feeds back into the flight.
+      const t = stamp / 1000, d = style.drift;
+      worldPosition.x += d * (Math.sin(t * 0.53) + 0.5 * Math.sin(t * 1.37 + 1.1)) / 1.5;
+      worldPosition.y += d * (Math.sin(t * 0.71 + 2.0) + 0.5 * Math.sin(t * 1.93 + 0.4)) / 1.5;
+      worldPosition.z += d * (Math.sin(t * 0.47 + 4.2) + 0.5 * Math.sin(t * 1.61 + 2.7)) / 1.5;
+    }
 
+    if (follows) {
+      state.flightDebug = {
+        t: r3(stamp / 1000), e: r3(fdt), dt: r3(dt), style: S.droneStyle,
+        focal: p3(grp.focalPos), center: p3(center), n: grp.framing ? grp.framing.length : grp.count,
+        target: p3(target), flight: p3(flightTarget), goalVel: p3(goalVel), feed: p3(feed),
+        pos: p3(drone.position), vel: p3(drone.velocity), acc: flightAccel ? [r3(flightAccel.x), r3(flightAccel.z)] : null,
+        shortcut: !!shortcut, holding, single: !!single, close: r3(closeFollow), manual,
+        lagLimit: r3(drone.lagLimit), screenBack: r3(drone.screenBack),
+      };
+    }
     let backward;
     if (follows) {
+      // Operator / pilot aim: a short lag on changes, with the subject's own
+      // velocity fed forward so a steady rider stays centred.
+      const sv = trackVelocity(drone.subjectTrack ??= {}, grp.focalPos, fdt);
+      const goal = { x: aim.x + sv.x * style.aimLag, z: aim.z + sv.z * style.aimLag };
+      const smooth = drone.aimSmooth;
+      if (!smooth || manual || Math.hypot(goal.x - smooth.x, goal.z - smooth.z) > 25) {
+        drone.aimSmooth = { ...goal };
+      } else {
+        const k = 1 - Math.exp(-dt / style.aimLag);
+        smooth.x += (goal.x - smooth.x) * k;
+        smooth.z += (goal.z - smooth.z) * k;
+      }
       backward = [
-        worldPosition.x - aim.x,
+        worldPosition.x - drone.aimSmooth.x,
         worldPosition.y - aimY,
-        worldPosition.z - aim.z,
+        worldPosition.z - drone.aimSmooth.z,
       ];
     } else {
       backward = [
@@ -2286,21 +2596,33 @@
     const length = Math.hypot(...backward);
     if (!(length > 1e-6) || (!follows && distance < 1e-6)) return { worldPosition, rotation };
     const [x, y, z] = backward.map((v) => v / length);
-    const [ux, uy, uz] = shortcut ? [0, 1, 0] : [rotation[3], rotation[4], rotation[5]];
+    // Following: a level horizon (gimbal), or the FPV airframe attitude.
+    const [ux, uy, uz] = follows ? [0, 1, 0] : [rotation[3], rotation[4], rotation[5]];
     const right = [uy * z - uz * y, uz * x - ux * z, ux * y - uy * x];
     const rightLength = Math.hypot(...right);
     if (!(rightLength > 1e-6)) return { worldPosition, rotation };
     const [rx, ry, rz] = right.map((v) => v / rightLength);
     const levelRight = [rx, ry, rz];
     const levelUp = [y * rz - z * ry, z * rx - x * rz, x * ry - y * rx];
-    const roll = shortcut ? updateDroneBank(drone, rx, rz, dt, grp.routeRider?.sim?.speed) : 0;
+    const att = follows ? updateDroneAttitude(drone, flightAccel, rx, rz, dt, style) : null;
+    const roll = att ? att.roll : 0, pitch = att ? att.pitch : 0;
+    if (state.flightDebug) {
+      state.flightDebug.aim = p3({ ...drone.aimSmooth, y: aimY });
+      state.flightDebug.roll = r3(roll); state.flightDebug.pitch = r3(pitch);
+    }
+    // Roll about the view axis (positive = right side down), then pitch about
+    // the right axis (positive = nose down, looking lower).
     const cos = Math.cos(roll), sin = Math.sin(roll);
+    const rolledRight = levelRight.map((v, i) => v * cos - levelUp[i] * sin);
+    const rolledUp = levelUp.map((v, i) => v * cos + levelRight[i] * sin);
+    const back = [x, y, z];
+    const pc = Math.cos(pitch), ps = Math.sin(pitch);
     return {
       worldPosition,
       rotation: [
-        ...levelRight.map((v, i) => v * cos - levelUp[i] * sin),
-        ...levelUp.map((v, i) => v * cos + levelRight[i] * sin),
-        x, y, z,
+        ...rolledRight,
+        ...rolledUp.map((v, i) => v * pc - back[i] * ps),
+        ...back.map((v, i) => v * pc + rolledUp[i] * ps),
       ],
     };
   }
@@ -2512,12 +2834,46 @@
     const previous = state.cameraGlide;
     const result = glideCameraPose(pose, tracking && grp !== undefined);
     const tiles = window.btApp?.tiles;
+    let final = result;
     if (grp && (grp.solo || S.cameraBehavior === 'drone') &&
         droneTerrainAvailable(tiles, grp.routeRider?.sim)) {
       // The final glide can take a line between two otherwise safe poses.
-      return applyDroneLensClearance(result, tiles, near, projection, state.cameraGlide, previous);
+      final = applyDroneLensClearance(result, tiles, near, projection, state.cameraGlide, previous);
     }
-    return result;
+    const debug = state.flightDebug;
+    state.flightDebug = null;
+    if (debug) {
+      try {
+        const r = final.rotation;
+        debug.out = p3(final.worldPosition);
+        debug.fwd = [r3(-r[6]), r3(-r[7]), r3(-r[8])];
+        debug.glide = p3(state.cameraGlide?.offset);
+        debug.lens = r3(state.cameraGlide?.lensLift);
+        debug.clk = state.frameClock;
+        recordFlight(debug);
+      } catch {}
+    }
+    return final;
+  }
+
+  function installRcUpdateHook(rc) {
+    if (cleanedUp || !rc || typeof rc.update !== 'function' || hookedRc === rc) return;
+    if (hookedRc && prevRcUpdate && hookedRc.update === wrappedRcUpdate) {
+      try { hookedRc.update = prevRcUpdate; } catch {}
+    }
+    hookedRc = rc;
+    prevRcUpdate = rc.update;
+    gameDtAcc = 0;
+    gameDtAt = 0;
+    wrappedRcUpdate = function (dt) {
+      if (typeof dt === 'number' && dt > 0 && dt < 5) {
+        gameDtAcc += dt;
+        gameDtAt = nowMs();
+      }
+      return prevRcUpdate.apply(this, arguments);
+    };
+    rc.update = wrappedRcUpdate;
+    log('hooked btApp.riderController.update (game clock)');
   }
 
   function installCamUpdateHook(cam) {
@@ -2626,7 +2982,7 @@
     log('hooked engine.render');
   }
 
-  // ---- Native-styled Biketerra HUD pill (mounted inside `.people-status`) + anchored popover ----
+  // ---- Native-styled Biketerra HUD pill (mounted beside the Public/Solo toggle in `.zone-people`) + anchored popover ----
   const chip = document.createElement('button');
   chip.type = 'button';
   chip.className = 'list-pill hud-pill bg-dark gs-chip gs-chip-hidden';
@@ -2797,7 +3153,7 @@
   smoothLbl.textContent = 'Smoothing';
   smoothRow.append(smoothLbl, smoothSlider, smoothVal);
 
-  // ---- Focal-anchored Group View pill (mounted to the left of `Group Cam` inside `.people-status`) ----
+  // ---- Focal-anchored Group View pill (mounted to the left of `Group Cam` in the people-zone pill row) ----
   const GROUP_VIEW_SVG =
     '<svg class="gs-ego-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<circle cx="12" cy="8" r="3"></circle>' +
@@ -2841,35 +3197,54 @@
   panel.append(head, hint, statusEl, outlineStatus, egoPanelBtn, behaviorSeg, soloDroneBtn, shortcutBtn, speedShortcutBtn, teleportFlyoverBtn, obstacleBtn, framingSeg, trackSeg, gapRow, pullRow, slideRow, smoothRow, groupsWrap, stopBtn);
   document.body.append(panel);
 
-  function findPeopleStatus() {
-    return (
-      document.querySelector('.hud-zone.zone-people .people-status') ||
-      document.querySelector('.people-status')
-    );
+  // Biketerra's people zone (Dec 2026 HUD): a flex column whose first child is the
+  // right-aligned `label.presence-toggle` (Public / Solo), followed by `.people-box`.
+  // The pills sit on the toggle's line, just left of it, in an absolutely positioned
+  // row so the game's column layout (and its rider-list scrolling) stays untouched.
+  const pillRow = document.createElement('div');
+  pillRow.className = 'gs-pill-row';
+  let observedPresence = null;
+  const presenceObserver = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => placePillRow())
+    : null;
+
+  function findPeopleZone() {
+    return document.querySelector('.hud-zone.zone-people');
+  }
+
+  function placePillRow() {
+    const zone = pillRow.parentElement;
+    const presence = zone ? zone.querySelector(':scope > .presence-toggle') : null;
+    if (presence !== observedPresence && presenceObserver) {
+      if (observedPresence) presenceObserver.unobserve(observedPresence);
+      if (presence) presenceObserver.observe(presence);
+    }
+    observedPresence = presence;
+    const beside = !!(presence && presence.offsetWidth > 0);
+    pillRow.classList.toggle('gs-beside-presence', beside);
+    if (beside) {
+      pillRow.style.setProperty('--gs-presence-w', presence.offsetWidth + 'px');
+      pillRow.style.setProperty('--gs-presence-h', presence.offsetHeight + 'px');
+      pillRow.style.setProperty('--gs-presence-top', presence.offsetTop + 'px');
+    }
   }
 
   function ensureChipMounted() {
     if (cleanedUp) return;
-    const statusBar = findPeopleStatus();
-    if (statusBar) {
-      statusBar.classList.add('gs-people-status');
-      const zone = statusBar.closest ? statusBar.closest('.hud-zone.zone-people') : null;
-      if (zone) zone.classList.add('gs-people-zone');
+    const zone = findPeopleZone();
+    if (zone) {
+      zone.classList.add('gs-people-zone');
       chip.classList.remove('gs-chip-floating', 'gs-chip-hidden');
       egoChip.classList.remove('gs-chip-floating', 'gs-chip-hidden');
-      if (chip.parentElement !== statusBar) {
-        if (typeof statusBar.prepend === 'function') {
-          statusBar.prepend(chip);
-        } else {
-          statusBar.append(chip);
-        }
+      if (egoChip.parentElement !== pillRow || chip.parentElement !== pillRow || egoChip.nextElementSibling !== chip) {
+        pillRow.append(egoChip, chip);
       }
-      if (egoChip.parentElement !== statusBar || egoChip.nextElementSibling !== chip) {
-        statusBar.insertBefore(egoChip, chip);
-      }
+      if (pillRow.parentElement !== zone) zone.append(pillRow);
+      placePillRow();
       return;
     }
-    // If Biketerra's `.people-status` isn't mounted yet, only show fallback floating chip once btApp is live
+    // If Biketerra's people zone isn't mounted yet, only show fallback floating chip once btApp is live
+    if (pillRow.parentElement) pillRow.remove();
     if (chip.parentElement !== document.body) {
       document.body.append(chip);
     }
@@ -2883,9 +3258,9 @@
     if (typeof chip.getBoundingClientRect !== 'function') return;
     const rect = chip.getBoundingClientRect();
     if (!rect || (rect.width === 0 && rect.height === 0)) return;
-    const statusBar = chip.closest ? chip.closest('.people-status') : null;
-    const anchor = (statusBar && typeof statusBar.getBoundingClientRect === 'function')
-      ? statusBar.getBoundingClientRect()
+    const zone = chip.closest ? chip.closest('.hud-zone.zone-people') : null;
+    const anchor = (zone && typeof zone.getBoundingClientRect === 'function')
+      ? zone.getBoundingClientRect()
       : rect;
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 720;
@@ -3212,6 +3587,9 @@
     if (app && app.camera && typeof app.camera.update === 'function' && hookedCam !== app.camera) {
       installCamUpdateHook(app.camera);
     }
+    if (rc && typeof rc.update === 'function' && hookedRc !== rc) {
+      installRcUpdateHook(rc);
+    }
 
     if (state.active && rc) {
       const grp = resolveTargetGroup(rc, { updateTracked: false });
@@ -3277,7 +3655,6 @@
     window.removeEventListener('resize', onResize);
     document.body.classList.remove('gs-ctrl-held');
     document.querySelectorAll('.gs-group-active-hdr').forEach((el) => el.classList.remove('gs-group-active-hdr'));
-    document.querySelectorAll('.gs-people-status').forEach((el) => el.classList.remove('gs-people-status'));
     document.querySelectorAll('.gs-people-zone').forEach((el) => el.classList.remove('gs-people-zone'));
     document.querySelectorAll('[data-gs-group-header]').forEach((el) => el.removeAttribute('data-gs-group-header'));
     try {
@@ -3286,11 +3663,17 @@
       }
     } catch {}
     try {
+      if (hookedRc && prevRcUpdate && hookedRc.update === wrappedRcUpdate) {
+        hookedRc.update = prevRcUpdate;
+      }
+    } catch {}
+    try {
       if (hookedEng && prevRender && hookedEng.render === wrappedRender) {
         hookedEng.render = prevRender;
       }
     } catch {}
-    try { chip.remove(); egoChip.remove(); panel.remove(); } catch {}
+    try { if (presenceObserver) presenceObserver.disconnect(); } catch {}
+    try { chip.remove(); egoChip.remove(); pillRow.remove(); panel.remove(); } catch {}
     if (window.__terraGroupSpectateHelpers === exportHelpersForTests) delete window.__terraGroupSpectateHelpers;
     log('cleaned up');
   });

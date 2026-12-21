@@ -1,4 +1,4 @@
-/* Trigger pill inside Biketerra's `.people-status` (inherits `.hud-pill` & `.bg-dark`)
+/* Trigger pill beside Biketerra's Public/Solo toggle in `.zone-people`
  * Note: intentionally avoids adding custom `backdrop-filter` per Vulkan/ANGLE GPU guidance. */
 .gs-chip {
   display: inline-flex;
@@ -46,7 +46,7 @@
 .gs-chip.active .gs-dot {
   display: inline-block;
 }
-/* Fallback position only when Biketerra's `.people-status` container is absent */
+/* Fallback position only when Biketerra's people zone is absent */
 .gs-chip.gs-chip-floating {
   position: fixed;
   top: 0.5rem;
@@ -229,30 +229,34 @@ body.gs-ctrl-held .hud-zone.zone-people .rider.is-group:hover {
   background: color-mix(in oklab, var(--focus, #ffcd7c) 14%, var(--overlay-2, rgba(0, 0, 0, 0.25))) !important;
 }
 
-/* Keep Biketerra's `.people-status` bar on one crisp line without squeezing `< Indiv >` / `< W/kg >`
- * when Group View + Group Cam pills sit beside `Public` during a ride; overflow extends cleanly left. */
-.hud-zone.zone-people.gs-people-zone,
-.hud-zone.zone-people:has(.people-status .gs-chip) {
+/* Group View + Group Cam pills on the Public/Solo toggle's line in Biketerra's people zone.
+ * Absolutely positioned (offsets measured from `.presence-toggle` in JS) so the zone's
+ * flex column and rider-list scrolling are left untouched; extends cleanly to the left. */
+.hud-zone.zone-people.gs-people-zone {
+  position: relative;
   overflow: visible;
 }
-.people-status.gs-people-status,
-.people-status:has(.gs-chip) {
+.gs-pill-row {
   display: flex;
   flex-wrap: nowrap;
-  align-items: center;
+  align-items: stretch;
   justify-content: flex-end;
   gap: 0.35rem;
-  overflow: visible;
+  align-self: flex-end;
+  order: -1;
+  pointer-events: auto;
 }
-.people-status.gs-people-status > *,
-.people-status:has(.gs-chip) > * {
+.gs-pill-row.gs-beside-presence {
+  position: absolute;
+  top: var(--gs-presence-top, 0px);
+  right: calc(var(--gs-presence-w, 0px) + 0.35rem);
+  height: var(--gs-presence-h, auto);
+}
+.gs-pill-row > .gs-chip {
   flex-shrink: 0;
-  white-space: nowrap;
-  flex-wrap: nowrap;
-  min-width: max-content;
 }
 
-/* Compact icon + rider count pill to the left of `Group Cam` in `.people-status` */
+/* Compact icon + rider count pill to the left of `Group Cam` in the pill row */
 .gs-ego-chip {
   gap: 0.26rem;
   padding: 0.25rem 0.45rem;

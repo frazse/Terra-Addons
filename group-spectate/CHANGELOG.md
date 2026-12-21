@@ -1,3 +1,40 @@
+## 0.5.7
+- Drone (FPV): dragging and zooming no longer tilt the view. The drone treated your input as hard acceleration and banked up to 25 degrees; the tilt now eases back in over 1.5 s after you let go.
+- Drone: after a long game freeze the camera carries on beside the rider instead of being left metres behind, then chasing and braking hard.
+
+## 0.5.6
+- Drone: fixes the rider jerking back and forth on screen, most visible in FPV. The drone now flies on the game's own frame clock (the dt the game moves riders by) instead of wall-clock time, which drifted from it by up to a frame and showed up as up to ~1 m of jumps between rider and camera.
+- Diagnostics: the F8 drone log now holds ~30 s at high frame rates and records which clock was used.
+
+## 0.5.5
+- Fix the Group View and Group Cam pills floating in the top-right corner: Biketerra's Dec 2026 HUD removed the `.people-status` bar they were mounted in. They now sit on the same line as the Public/Solo toggle, just left of it, and follow its width as the label changes.
+- Drone: frame hitches (tile loading, GC) no longer make the camera surge or the FPV view lurch. Velocity estimates and the flight model now use the real time between frames instead of a time capped at 0.1 s, which made a 300 ms stall look like the pack had sped up 3x.
+- Drone: a jump in a tracked point (relocation, focal swap) keeps the last velocity estimate instead of resetting it to zero.
+- FPV: the tilt now follows the flight model's own (capped) acceleration rather than the rendered camera position, so ground clearance, the leash and relocations no longer jolt the horizon.
+- Soft group membership uses real elapsed time too, so a hitch no longer briefly fades riders out.
+- Diagnostics: press F8 to save the last ~25 s of drone flight data to `~/Downloads/Terra/drone-log-*.json`.
+
+## 0.5.4
+- Fix choppy camera when other riders are in view: Biketerra only refreshes a non-focal rider's mid position on its throttled full update (every 33 ms close by, up to every 1.5 s further away), so the group centre stair-stepped. Rider positions are now rebuilt every frame from the live, dead-reckoned position.
+
+## 0.5.3
+- Riders now fade in and out of the camera framing instead of popping in/out of the group: a rider losing ground starts fading from ~80% of the gap setting (earlier if the gap is opening fast), and a rider bridging across fades in before they arrive.
+- Riders passing (or being passed) at a big speed difference are ignored by the framing.
+- Group centre, spread and drone screen fit use the faded weights, so joins/leaves no longer make the camera jump.
+
+## 0.5.2
+- Focal rider outline now traces only the rider's avatar, not the bike.
+
+## 0.5.1
+- Fix the drone swaying left and right: it matched the rider's full velocity, so it copied (and slightly overshot) every weave and lane drift. It now matches only the speed along the road, taken from the route itself, and smooths sideways movement as before.
+
+## 0.5.0
+- Drone holds its set distance at any speed instead of trailing further behind the faster you ride (it matches the rider's / flight line's velocity).
+- Corner hold brakes smoothly instead of stopping dead in a single frame.
+- Drone speed and acceleration are capped like a real airframe.
+- New "Drone style" setting: gimbal (level horizon, smooth operator aim; default) or FPV (banks and pitches with acceleration).
+- Faint hover drift so the drone shot doesn't look perfectly locked.
+
 ## 0.4.9
 - Show the focal rider outline only while Group Cam or Solo Drone is active.
 

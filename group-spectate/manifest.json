@@ -1,7 +1,7 @@
 {
   "id": "group-spectate",
   "name": "Group Spectate",
-  "version": "0.4.9",
+  "version": "0.5.7",
   "category": "Camera",
   "description": "Focus Biketerra's camera on the mean position of a group. Toggle focal-anchored Group View from the pill next to Group Cam (or Zwift Ride LB + Right Power) to follow your/focal rider's pack, or Ctrl+click a group header / pick any live pack.",
   "matches": ["https://biketerra.com/ride*", "https://biketerra.com/spectate*"],
@@ -57,6 +57,14 @@
       "type": "checkbox",
       "default": false,
       "description": "Fly over loaded terrain after a long Drone camera relocation. When off, jump to the rider."
+    },
+    {
+      "key": "droneStyle",
+      "label": "Drone style",
+      "type": "select",
+      "options": ["gimbal", "fpv"],
+      "default": "gimbal",
+      "description": "gimbal = cinematic drone with a level horizon and a smooth, slightly lagging aim; fpv = camera fixed to the drone, banking and pitching as it accelerates."
     },
     {
       "key": "droneAvoidObstacles",
