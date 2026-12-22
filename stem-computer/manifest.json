@@ -1,0 +1,195 @@
+{
+  "id": "stem-computer",
+  "name": "Stem Computer",
+  "version": "0.9.7",
+  "description": "A stem-mounted bike computer with live ride stats, ClimbPro, the rider list, chat, and a route map. Alt+B switches pages.",
+  "matches": [
+    "https://biketerra.com/ride*"
+  ],
+  "js": [
+    "display.js",
+    "main.js"
+  ],
+  "enabled": true,
+  "settings": [
+    {
+      "key": "speed_unit",
+      "label": "Speed and distance units",
+      "type": "select",
+      "default": "Metric",
+      "options": [
+        "Metric",
+        "Imperial"
+      ]
+    },
+    {
+      "key": "page_one",
+      "label": "Page 1 fields",
+      "type": "text",
+      "default": "Speed:large, Power:small, Heart rate:small, Cadence:small",
+      "description": "Enter up to six comma-separated fields. Use label:width:font, for example Average power:large:125%. Width can be small, medium, or large. Add :graph to plot a numeric field, for example Power:large:graph. Expand Available data fields in the preview for field names."
+    },
+    {
+      "key": "page_two",
+      "label": "Page 2 fields",
+      "type": "text",
+      "default": "Distance:large, Time:medium, Grade:medium",
+      "description": "Enter up to six comma-separated fields. Use label:width:font, for example Average power:large:125%. Width can be small, medium, or large. Add :graph to plot a numeric field, for example Power:large:graph. Expand Available data fields in the preview for field names."
+    },
+    {
+      "key": "climb_page",
+      "label": "Show ClimbPro near a climb",
+      "type": "checkbox",
+      "default": true,
+      "description": "Open ClimbPro within 150 m of the start, or when joining a climb already in progress. You can cycle away after it opens."
+    },
+    {
+      "key": "rider_text_size",
+      "label": "Rider List text size",
+      "type": "select",
+      "default": "Large",
+      "options": [
+        "Extra small",
+        "Small",
+        "Compact",
+        "Medium",
+        "Large",
+        "Extra large",
+        "Huge"
+      ]
+    },
+    {
+      "key": "rider_name_format",
+      "label": "Rider List name format",
+      "type": "select",
+      "default": "Josef Nilsson",
+      "options": [
+        "Josef Nilsson",
+        "J.Nilsson",
+        "Josef N",
+        "J.N"
+      ]
+    },
+    {
+      "key": "riders_per_screen",
+      "label": "Riders per screen",
+      "type": "select",
+      "default": "4",
+      "options": [
+        "3",
+        "4",
+        "5"
+      ]
+    },
+    {
+      "key": "rider_show_gap",
+      "label": "Show rider gaps",
+      "type": "checkbox",
+      "default": true
+    },
+    {
+      "key": "rider_show_power",
+      "label": "Show rider power",
+      "type": "checkbox",
+      "default": true
+    },
+    {
+      "key": "data_text_size",
+      "label": "Data page text size",
+      "type": "select",
+      "default": "Medium",
+      "options": [
+        "Extra small",
+        "Small",
+        "Compact",
+        "Medium",
+        "Large",
+        "Extra large",
+        "Huge"
+      ]
+    },
+    {
+      "key": "chat_text_size",
+      "label": "Chat text size",
+      "type": "select",
+      "default": "Medium",
+      "options": [
+        "Extra small",
+        "Small",
+        "Compact",
+        "Medium",
+        "Large",
+        "Extra large",
+        "Huge"
+      ]
+    },
+    {
+      "key": "chat_name_format",
+      "label": "Chat name format",
+      "type": "select",
+      "default": "Josef Nilsson",
+      "options": [
+        "Josef Nilsson",
+        "J.Nilsson",
+        "Josef N",
+        "J.N"
+      ]
+    },
+    {
+      "key": "map_stats_position",
+      "label": "Map stats position",
+      "type": "select",
+      "default": "Bottom",
+      "options": [
+        "Top",
+        "Bottom",
+        "Hidden"
+      ]
+    },
+    {
+      "key": "map_fields",
+      "label": "Map stats",
+      "type": "text",
+      "default": "Speed, Power, Heart rate",
+      "description": "Enter up to three comma-separated field names from Available data fields."
+    },
+    {
+      "key": "map_zoom",
+      "label": "Map zoom",
+      "type": "select",
+      "default": "Standard",
+      "options": [
+        "Close",
+        "Standard",
+        "Wide"
+      ],
+      "description": "Sets the zoom for Route line, 3D route, and 3D terrain. Biketerra minimap follows the native map zoom."
+    },
+    {
+      "key": "map_source",
+      "label": "Map source",
+      "type": "select",
+      "default": "Biketerra minimap",
+      "options": [
+        "Biketerra minimap",
+        "Route line",
+        "3D route",
+        "3D terrain"
+      ],
+      "description": "Choose the OSM minimap, a flat route line, a tilted route, or a 3D terrain map drawn from Biketerra\u2019s loaded ground tiles."
+    },
+    {
+      "key": "backlight",
+      "label": "Screen backlight",
+      "type": "select",
+      "default": "Auto",
+      "options": [
+        "Auto",
+        "Low",
+        "Medium",
+        "High"
+      ],
+      "description": "Auto adjusts display brightness for daylight, night, and tunnels."
+    }
+  ]
+}
