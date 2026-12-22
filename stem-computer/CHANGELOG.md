@@ -1,3 +1,9 @@
+## 0.9.9
+- Keep the backlight independent of the headlight even when the ride renderer starts before the addon.
+
+## 0.9.8
+- Stabilize terrain contours and water features as the rider moves.
+
 ## 0.9.7
 - Add a stem-mounted bike computer that follows the handlebars across camera views.
 - Add configurable data pages with live ride fields, virtual gear and ERG targets, and 60-second graphs.

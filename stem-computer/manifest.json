@@ -1,7 +1,7 @@
 {
   "id": "stem-computer",
   "name": "Stem Computer",
-  "version": "0.9.7",
+  "version": "0.9.9",
   "description": "A stem-mounted bike computer with live ride stats, ClimbPro, the rider list, chat, and a route map. Alt+B switches pages.",
   "matches": [
     "https://biketerra.com/ride*"

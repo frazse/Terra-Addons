@@ -269,7 +269,9 @@ function makeCoarseTerrainSource() {
     return service?.peekElevationAtZoom(x,z,12) ?? service?.peekElevationAtZoom(x,z,10);
   }
   function waterAt(x,z) {
-    return waterType !== undefined && baseMap?.getGroundType(x,z) === waterType;
+    if (waterType === undefined) return undefined;
+    const type = baseMap?.getGroundType(x,z);
+    return type == null ? undefined : type === waterType;
   }
   return {
     waterAt,
@@ -320,17 +322,89 @@ function patchBacklightShader(descriptor) {
     '}\n')};
 }
 
-function installBacklightShader() {
-  const prototype = globalThis.GPUDevice?.prototype;
-  const original = prototype?.createShaderModule;
-  if (typeof original !== 'function') return;
-  function createShaderModule(descriptor) {
-    return original.call(this,closed ? descriptor : patchBacklightShader(descriptor));
+function installBacklightRenderer(scope,engine,getDraw) {
+  const {gpu,format} = engine.device;
+  const originalRender = engine.render;
+  const pipelines = new Map();
+  let active = true;
+
+  function pipelineFor(count) {
+    if (!pipelines.has(count)) {
+      pipelines.set(count,null);
+      Promise.resolve().then(async () => {
+        if (!active) return;
+        const path = '/src/lib/3d/render/webgpu/engine/';
+        const {PIPELINES,DEPTH_FORMAT} = globalThis.__modules.require(path+'pipelines.js');
+        const {getPipelineDescriptor} = globalThis.__modules.require(path+'pipeline-descriptor.js');
+        const spec = PIPELINES.find(spec => spec.id === 'skinned');
+        const stock = {label:spec.id,code:spec.code.join('\n')};
+        const screen = patchBacklightShader(stock);
+        if (screen === stock) throw new Error('Bike shader no longer has the backlight insertion point');
+        const descriptor = getPipelineDescriptor(gpu,{
+          ...screen,label:'terra_stem_backlight',groups:spec.groups,
+          vertex:{entryPoint:'vs_main',buffers:spec.vertex},
+          fragment:{entryPoint:'fs_main',targets:[{format,blend:{
+            color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha'},
+            alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'},
+          }}]},
+          depthStencil:{format:DEPTH_FORMAT,depthWriteEnabled:true,depthCompare:'less'},
+          primitive:{topology:'triangle-list',cullMode:'back',frontFace:'ccw'},
+          multisample:{count},
+        },engine.layouts);
+        const pipeline = await gpu.createRenderPipelineAsync(descriptor);
+        if (active) pipelines.set(count,pipeline);
+      }).catch(report);
+    }
+    return pipelines.get(count);
   }
-  prototype.createShaderModule = createShaderModule;
-  return () => {
-    if (prototype.createShaderModule === createShaderModule) prototype.createShaderModule = original;
-  };
+
+  function render(state,queue) {
+    const draw = active && getDraw();
+    if (!draw || !queue?.draws?.includes(draw)) return originalRender.call(this,state,queue);
+    const originalCreateEncoder = gpu.createCommandEncoder;
+    function createCommandEncoder(...args) {
+      const encoder = originalCreateEncoder.apply(this,args);
+      const begin = encoder.beginRenderPass;
+      encoder.beginRenderPass = function (descriptor) {
+        const pass = begin.call(this,descriptor);
+        if (descriptor.label !== 'main') return pass;
+        const pipeline = pipelineFor(descriptor.colorAttachments[0].resolveTarget ? 4 : 1);
+        if (!pipeline) return pass;
+        const {setPipeline,setBindGroup,drawIndexed} = pass;
+        let currentPipeline;
+        let entityGroup;
+        pass.setPipeline = function (next) {
+          currentPipeline = next;
+          return setPipeline.call(this,next);
+        };
+        pass.setBindGroup = function (index,group,...offsets) {
+          if (index === 1) entityGroup = group;
+          return setBindGroup.call(this,index,group,...offsets);
+        };
+        pass.drawIndexed = function (...drawArgs) {
+          if (entityGroup !== draw.groups[1] || !currentPipeline) return drawIndexed.apply(this,drawArgs);
+          // Both pipelines use the same explicit layouts, so the existing bindings carry over.
+          setPipeline.call(this,pipeline);
+          try { return drawIndexed.apply(this,drawArgs); }
+          finally { setPipeline.call(this,currentPipeline); }
+        };
+        return pass;
+      };
+      return encoder;
+    }
+    gpu.createCommandEncoder = createCommandEncoder;
+    try { return originalRender.call(this,state,queue); }
+    finally {
+      if (gpu.createCommandEncoder === createCommandEncoder) gpu.createCommandEncoder = originalCreateEncoder;
+    }
+  }
+
+  engine.render = render;
+  scope.onRelease(() => {
+    active = false;
+    pipelines.clear();
+    if (engine.render === render) engine.render = originalRender;
+  });
 }
 
 function makeComputer(scope,engine,fit) {
@@ -366,6 +440,7 @@ function makeComputer(scope,engine,fit) {
   const unreadableMinimaps = new WeakSet();
   const coarseTerrain = makeCoarseTerrainSource();
   return {
+    draw,
     add(frameState,queue,attachment) {
       const {rider,bike,steering} = attachment;
       const {anchor} = fit;
@@ -462,6 +537,7 @@ function attachFeature(scope,{engine}) {
   let computerScope;
   let activeFit;
   let failed = false;
+  installBacklightRenderer(scope,engine,() => computer?.draw);
   return {
     frame(state,queue) {
       try {
@@ -658,7 +734,6 @@ terra.ui.addStyle(`
   }
 `);
 
-const restoreBacklightShader = installBacklightShader();
 const refreshTimer = setInterval(refresh,350);
 const unsubscribe = terra.ride.onRide(next => {
   frame = next;
@@ -675,7 +750,6 @@ terra.settings.preview(paintPreview);
 window.addEventListener('keydown',keydown);
 terra.onCleanup(() => {
   closed = true;
-  restoreBacklightShader?.();
   keepMinimapLayout(false);
   clearInterval(refreshTimer);
   unsubscribe?.();

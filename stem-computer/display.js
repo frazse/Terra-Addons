@@ -499,7 +499,7 @@ function routeMapReadout(sim, range, includeElevation = false, tiles, coarseHeig
     }
     const first = points[0], last = points.at(-1);
     const loop = points.length > 20 && Math.hypot(first.x-last.x,first.z-last.z) < 12;
-    route = {points,loop,lastIndex:0};
+    route = {points,loop,lastIndex:0,terrainSamples:new Map()};
     routeMapCache.set(nodes,route);
   }
   const {points,loop} = route;
@@ -608,49 +608,68 @@ function routeMapReadout(sim, range, includeElevation = false, tiles, coarseHeig
   for (let mark=Math.floor(distance/spacing)*spacing+spacing;mark<=end;mark+=spacing) {
     marks.push(project(pointAt(mark)));
   }
-  const terrain = sampleMapTerrain(tiles,startPoint,forwardX,forwardZ,range,coarseHeight,coarseWater);
-  return {trail,ahead,marks,terrain};
+  const terrain = sampleMapTerrain(tiles,startPoint,forwardX,forwardZ,range,coarseHeight,coarseWater,route.terrainSamples);
+  return {trail,ahead,marks,terrain,terrainDatum:height*scale};
 }
 
-function sampleMapTerrain(tiles,origin,forwardX,forwardZ,range,coarseHeight,coarseWater) {
+function sampleMapTerrain(tiles,origin,forwardX,forwardZ,range,coarseHeight,coarseWater,cache = new Map()) {
   const hasDetailedTiles = typeof tiles?.tileAt === 'function' && typeof tiles.heightAt === 'function';
   if (!hasDetailedTiles && !coarseHeight) return null;
   const scale = 200/range;
+  const cell = Math.round(range/8);
+  const corners = [-.7,3.35].flatMap(ahead => [-3.6,3.6].map(side => [
+    origin.x+range*(forwardX*ahead-forwardZ*side),
+    origin.z+range*(forwardZ*ahead+forwardX*side),
+  ]));
+  const bounds = axis => [Math.floor(Math.min(...corners.map(p => p[axis]))/cell),
+    Math.ceil(Math.max(...corners.map(p => p[axis]))/cell)];
+  const [minX,maxX] = bounds(0), [minZ,maxZ] = bounds(1);
   const grid = [];
-  for (let row=0;row<=20;row++) {
-    // Spend more samples close to the bike where hills occupy more pixels.
-    const forward = range*(-.58+3.83*(row/20)**1.55);
-    const depth = Math.max(.62,1+forward*scale/370);
+  for (let row=minZ;row<=maxZ;row++) {
     const samples = [];
-    for (let column=0;column<=16;column++) {
-      const side = range*(column-8)*.15*depth;
-      const x = origin.x+forwardX*forward-forwardZ*side;
-      const z = origin.z+forwardZ*forward+forwardX*side;
-      let height;
-      let water = false;
-      try {
-        if (hasDetailedTiles && tiles.tileAt(x,z)) {
-          height = tiles.heightAt(x,z);
-          const waterHeight = tiles.getLand?.(x,z)?.getWaterHeight?.(x,z);
-          if (isNumber(waterHeight) && (!isNumber(height) || waterHeight >= height-.15)) {
-            water = true;
-            height = waterHeight;
+    for (let column=minX;column<=maxX;column++) {
+      const x = column*cell, z = row*cell;
+      const dx = x-origin.x, dz = z-origin.z;
+      const side = dz*forwardX-dx*forwardZ, forward = dx*forwardX+dz*forwardZ;
+      const depth = Math.max(.62,1+forward*scale/370);
+      // The display frustum gets wider with depth. Keep one cell of margin.
+      if (forward < -.7*range-cell || forward > 3.35*range+cell ||
+          Math.abs(side)*scale > 203*depth+cell*scale*2) {
+        samples.push(null);
+        continue;
+      }
+      const key = cell+':'+column+':'+row;
+      let sample = cache.get(key);
+      if (!sample) {
+        let height, water;
+        try {
+          if (hasDetailedTiles && tiles.tileAt(x,z)) {
+            height = tiles.heightAt(x,z);
+            const land = tiles.getLand?.(x,z);
+            const wet = land?.getWaterHeight?.(x,z);
+            if (isNumber(wet) && (!isNumber(height) || wet >= height-.15)) {
+              height = wet;
+              water = true;
+            } else if (land?.getWaterHeight) water = false;
           }
-        } else {
-          if (coarseHeight) height = coarseHeight(x,z);
-          water = coarseWater?.(x,z) === true;
+          if (!isNumber(height) && coarseHeight) height = coarseHeight(x,z);
+          if (water === undefined) water = coarseWater?.(x,z);
+        } catch {}
+        if (isNumber(height)) {
+          sample = {height,water};
+          // Wait for the water mask before freezing the cell.
+          if (water !== undefined) cache.set(key,sample);
         }
-      } catch {}
-      samples.push(isNumber(height) ? [
-        Math.round(side*scale),Math.round(forward*scale),Math.round((height-origin.y)*scale*10)/10,water,
-      ] : null);
+      }
+      samples.push(sample ? [side*scale,forward*scale,(sample.height-origin.y)*scale,sample.water] : null);
     }
     grid.push(samples);
   }
+  while (cache.size > 7000) cache.delete(cache.keys().next().value);
   return grid;
 }
 
-function paintMapTerrain(ctx,grid,project,range = MAP_RANGES.Standard) {
+function paintMapTerrain(ctx,grid,project,range = MAP_RANGES.Standard,datum = 0) {
   const scale = 200/range;
   const contourStep = (range >= MAP_RANGES.Wide ? 20 : 10)*scale;
   const lowColor = [31,78,79], midColor = [69,104,75], highColor = [165,142,91];
@@ -660,10 +679,10 @@ function paintMapTerrain(ctx,grid,project,range = MAP_RANGES.Standard) {
     const low = Math.min(...points.map(p => p[2]));
     const high = Math.max(...points.map(p => p[2]));
     const step = contourStep*Math.max(1,Math.ceil((high-low)/contourStep/12));
-    const first = Math.floor(low/step)+1;
-    const last = Math.floor(high/step);
+    const first = Math.floor((low+datum)/step)+1;
+    const last = Math.floor((high+datum)/step);
     for (let level=first;level<=last;level++) {
-      const height = level*step;
+      const height = level*step-datum;
       const crossings = [];
       for (let i=0;i<3;i++) {
         const a = points[i], b = points[(i+1)%3];
@@ -702,7 +721,7 @@ function paintMapTerrain(ctx,grid,project,range = MAP_RANGES.Standard) {
     const nx = dy*ez-dz*ey, ny = dz*ex-dx*ez, nz = dx*ey-dy*ex;
     const direction = nz < 0 ? -1 : 1;
     const slope = direction*(nx*.70-ny*.44+nz*.56)/(Math.hypot(nx,ny,nz) || 1);
-    const elevation = (a[2]+b[2]+c[2])/(3*scale);
+    const elevation = ((a[2]+b[2]+c[2])/3+datum)/scale-100;
     const amount = elevation < 0 ? clamp(-elevation/100,0,1) : clamp(elevation/175,0,1);
     const tint = elevation < 0 ? lowColor : highColor;
     const shade = (slope-.56)*69;
@@ -727,16 +746,23 @@ function paintMapTerrain(ctx,grid,project,range = MAP_RANGES.Standard) {
   }
 
   const screen = grid.map(row => row.map(point => point && project(point)));
-  for (let row=grid.length-2;row>=0;row--) {
+  const triangles = [];
+  function queue(points,projected) {
+    if (points.every(Boolean)) triangles.push({points,projected,depth:
+      (points[0][1]+points[1][1]+points[2][1])/3});
+  }
+  for (let row=0;row<grid.length-1;row++) {
     for (let column=0;column+1<grid[row].length;column++) {
       const a = grid[row][column], b = grid[row][column+1];
       const c = grid[row+1][column], d = grid[row+1][column+1];
       const pa = screen[row][column], pb = screen[row][column+1];
       const pc = screen[row+1][column], pd = screen[row+1][column+1];
-      triangle(a,b,c,pa,pb,pc);
-      triangle(b,d,c,pb,pd,pc);
+      queue([a,b,c],[pa,pb,pc]);
+      queue([b,d,c],[pb,pd,pc]);
     }
   }
+  triangles.sort((a,b) => b.depth-a.depth);
+  for (const {points,projected} of triangles) triangle(...points,...projected);
 }
 
 function routePerspective([side,forward,elevation=0],x,y,terrainView = false) {
@@ -766,7 +792,7 @@ function paintRoutePerspective(ctx,map,left,top,width,height,range) {
   for (let distance=-120;distance<=1100;distance+=60) {
     line(project([-420,distance]),project([420,distance]));
   }
-  if (map.terrain) paintMapTerrain(ctx,map.terrain,project,range);
+  if (map.terrain) paintMapTerrain(ctx,map.terrain,project,range,map.terrainDatum);
 
   function road(points,color,edge) {
     const screen = points.map(project);
